@@ -62,10 +62,14 @@ export default function App() {
   const [profile, setProfile] = useState(() => load('tt-profile', null));
   const [dateOffset, setDateOffset] = useState(0);
   const [filter, setFilter] = useState('all');
-  const [bookings, setBookings] = useState(() => load('tt-bookings', null) ?? seedBookings());
-  const [settings, setSettings] = useState(() => ({ ...DEFAULT_SETTINGS, ...load('tt-settings', {}) }));
-  const [blockedRooms, setBlockedRooms] = useState(() => load('tt-blocked-rooms', []));
+  const [bookings, setBookings] = useState(() =>
+    isSupabaseConfigured ? [] : load('tt-bookings', null) ?? seedBookings());
+  const [settings, setSettings] = useState(() =>
+    isSupabaseConfigured ? DEFAULT_SETTINGS : { ...DEFAULT_SETTINGS, ...load('tt-settings', {}) });
+  const [blockedRooms, setBlockedRooms] = useState(() => isSupabaseConfigured ? [] : load('tt-blocked-rooms', []));
   const [live, setLive] = useState(false);
+  const [connectFailed, setConnectFailed] = useState(false);
+  const connecting = isSupabaseConfigured && !live && !connectFailed;
   const [admin, setAdmin] = useState(false);
   const [toast, setToast] = useState(null);
 
@@ -90,9 +94,9 @@ export default function App() {
   /* ------------------------------ data layer ------------------------------ */
   // Demo mode persists to localStorage. With Supabase env vars set, the same
   // state is hydrated from Postgres and kept fresh over realtime.
-  useEffect(() => { if (!live) save('tt-bookings', bookings); }, [bookings, live]);
-  useEffect(() => { if (!live) save('tt-settings', settings); }, [settings, live]);
-  useEffect(() => { if (!live) save('tt-blocked-rooms', blockedRooms); }, [blockedRooms, live]);
+  useEffect(() => { if (!isSupabaseConfigured) save('tt-bookings', bookings); }, [bookings]);
+  useEffect(() => { if (!isSupabaseConfigured) save('tt-settings', settings); }, [settings]);
+  useEffect(() => { if (!isSupabaseConfigured) save('tt-blocked-rooms', blockedRooms); }, [blockedRooms]);
 
   useEffect(() => {
     if (!isSupabaseConfigured) return;
@@ -120,7 +124,10 @@ export default function App() {
     }
 
     fetchAll().catch(() => {
-      if (!cancelled) setToast('Could not reach Supabase — running in demo mode on this device.');
+      if (cancelled) return;
+      setConnectFailed(true);
+      setBookings(load('tt-bookings', null) ?? seedBookings());
+      setToast('Could not reach Supabase — running in demo mode on this device.');
     });
 
     const channel = supabase
@@ -346,7 +353,7 @@ export default function App() {
           {currentSlot ? 'Currently playing' : 'Table status'}
           <span className="ml-auto flex items-center gap-1 normal-case tracking-normal text-zinc-400">
             {live ? <Wifi size={13} /> : <WifiOff size={13} />}
-            {live ? 'Live for everyone' : 'Demo mode'}
+            {live ? 'Live for everyone' : connecting ? 'Connecting…' : 'Demo mode'}
           </span>
         </div>
         {currentSlot ? (
@@ -381,7 +388,7 @@ export default function App() {
             </span>
           </p>
         )}
-        {!live && (
+        {!live && !connecting && (
           <p className="mt-3 text-[11px] leading-relaxed text-zinc-500">
             Demo mode: bookings live on this device only, with sample slots. Add Supabase keys to make it shared &amp; real-time.
           </p>
