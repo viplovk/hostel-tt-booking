@@ -17,6 +17,11 @@ Mobile-first, minimalist booking for the hostel table tennis table. One table,
 - **Admin mode** (shield icon, PIN-protected) — force-clear no-shows,
   block/unblock slots or a range of hours with a label, change max slots and
   open/close times, overview counts, block repeat no-show room numbers.
+- **Online payment (Razorpay, auto-verified)** — ₹1 per 30-min slot by
+  default (price + on/off toggle in Admin settings). The slot is held for
+  10 minutes while paying; a Supabase Edge Function creates the Razorpay
+  order and verifies the checkout signature, and the Razorpay webhook is the
+  source of truth if a phone dies mid-payment. See below.
 - **PWA** — installable on Android/iOS (Add to Home Screen), ready to wrap
   into an APK with PWABuilder.
 
@@ -61,6 +66,27 @@ For local dev with Supabase, copy `.env.example` to `.env.local` and fill it in.
 > honest students, not someone reading the JS bundle / calling the Supabase API
 > directly. The schema comments show how to lock writes down properly with
 > Supabase Auth (Google sign-in) + an admin allowlist when you want that.
+
+## Enable Razorpay payments (₹1/slot, auto-verified)
+
+1. Create a [Razorpay](https://razorpay.com) account and complete KYC
+   (PAN + bank account). Money settles to your bank account — gateway
+   payments cannot land on a personal UPI ID, and personal UPI has no API
+   for auto-verification.
+2. Run `supabase/migrations/002_payments.sql` in the Supabase SQL Editor
+   (fresh installs already have it via `schema.sql`).
+3. Deploy the Edge Function in `supabase/functions/payments/` (Supabase →
+   Edge Functions → Deploy, name it `payments`, **Verify JWT: OFF**), and set
+   its secrets: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`,
+   `RAZORPAY_WEBHOOK_SECRET`. Secrets live only in Supabase — never in
+   Vercel or the frontend.
+4. In Razorpay → Settings → Webhooks, add
+   `https://<project-ref>.supabase.co/functions/v1/payments/webhook`
+   with events `payment.captured`, `order.paid`, `payment.failed`, using the
+   same webhook secret.
+5. In the app: Admin mode → set price → toggle **Online payment** on.
+   Test first with Razorpay test keys (test UPI `success@razorpay`), then
+   swap the secrets to live keys.
 
 ## Deploy on Vercel
 

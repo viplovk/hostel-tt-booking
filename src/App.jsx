@@ -33,7 +33,22 @@ function save(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode */ }
 }
 
-const DEFAULT_SETTINGS = { max_slots_per_day: 1, open_time: '06:00', close_time: '23:00' };
+const DEFAULT_SETTINGS = {
+  max_slots_per_day: 1, open_time: '06:00', close_time: '23:00',
+  price_paise: 100, payments_enabled: false,
+};
+const fmtPrice = (paise) => (paise % 100 === 0 ? `₹${paise / 100}` : `₹${(paise / 100).toFixed(2)}`);
+
+function loadRazorpayCheckout() {
+  return new Promise((resolve) => {
+    if (window.Razorpay) return resolve(true);
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+    document.body.appendChild(script);
+  });
+}
 
 function seedBookings() {
   const today = dateKey(new Date());
@@ -117,6 +132,8 @@ export default function App() {
           max_slots_per_day: s.data.max_slots_per_day,
           open_time: s.data.open_time.slice(0, 5),
           close_time: s.data.close_time.slice(0, 5),
+          price_paise: s.data.price_paise ?? 100,
+          payments_enabled: Boolean(s.data.payments_enabled),
         });
       }
       if (r.data) setBlockedRooms(r.data.map((x) => x.room_number));
@@ -160,6 +177,10 @@ export default function App() {
   }
 
   /* ------------------------------- derived -------------------------------- */
+  const visibleBookings = bookings.filter(
+    (b) => !(b.payment_status === 'pending' && b.created_at &&
+      Date.now() - new Date(b.created_at).getTime() > 10 * 60000)
+  );
   const selectedDate = dateKey(addDays(now, dateOffset));
   const todayKey = dateKey(now);
 
@@ -173,9 +194,9 @@ export default function App() {
 
   const bySlot = useMemo(() => {
     const map = new Map();
-    bookings.filter((b) => b.date === selectedDate).forEach((b) => map.set(b.slot_time, b));
+    visibleBookings.filter((b) => b.date === selectedDate).forEach((b) => map.set(b.slot_time, b));
     return map;
-  }, [bookings, selectedDate]);
+  }, [visibleBookings, selectedDate]);
 
   const isMine = (b) => Boolean(
     profile && b && b.status === 'booked' &&
@@ -183,16 +204,16 @@ export default function App() {
     String(b.student_name || '').trim().toLowerCase() === profile.name.trim().toLowerCase()
   );
 
-  const myBookings = bookings
+  const myBookings = visibleBookings
     .filter((b) => isMine(b) && slotDateTime(b.date, b.slot_time) > addDays(now, -1))
     .sort((a, b) => `${a.date}${a.slot_time}`.localeCompare(`${b.date}${b.slot_time}`));
 
   const nowMins = now.getHours() * 60 + now.getMinutes();
   const currentSlot = slots.find((s) => toMinutes(s) <= nowMins && nowMins < toMinutes(s) + 30);
   const currentEntry = currentSlot
-    ? bookings.find((b) => b.date === todayKey && b.slot_time === currentSlot)
+    ? visibleBookings.find((b) => b.date === todayKey && b.slot_time === currentSlot)
     : null;
-  const nextBooking = bookings
+  const nextBooking = visibleBookings
     .filter((b) => b.date === todayKey && b.status === 'booked' && toMinutes(b.slot_time) > nowMins)
     .sort((a, b) => a.slot_time.localeCompare(b.slot_time))[0];
   const countdown = currentSlot
@@ -211,7 +232,7 @@ export default function App() {
     }
     if (slotDateTime(selectedDate, slotTime) <= now) return 'That slot has already started.';
     if (bySlot.has(slotTime)) return 'That slot was just taken.';
-    const mineThatDay = bookings.filter((b) => b.date === selectedDate && isMine(b));
+    const mineThatDay = visibleBookings.filter((b) => b.date === selectedDate && isMine(b));
     if (mineThatDay.length >= settings.max_slots_per_day) {
       return `Max ${settings.max_slots_per_day} slot${settings.max_slots_per_day > 1 ? 's' : ''} per student per day. Cancel your other slot first.`;
     }
@@ -234,15 +255,76 @@ export default function App() {
     setConfirmSlot(slotTime);
   }
 
+  async function payWithRazorpay(orderRequest) {
+    const { data, error } = await supabase.functions.invoke('payments', { body: orderRequest });
+    if (error || data?.error) {
+      let message = data?.error;
+      if (!message && error?.context) {
+        try { message = (await error.context.json())?.error; } catch { /* keep generic */ }
+      }
+      throw new Error(message || 'Could not start payment. Try again.');
+    }
+    if (!(await loadRazorpayCheckout())) throw new Error('Payment page failed to load. Check your connection.');
+    return new Promise((resolve) => {
+      const rzp = new window.Razorpay({
+        key: data.key_id,
+        amount: data.amount,
+        currency: 'INR',
+        name: 'Hostel TT',
+        description: 'Table tennis slot booking',
+        order_id: data.order_id,
+        prefill: { name: profile?.name || '' },
+        theme: { color: '#f59e0b' },
+        handler: async (response) => {
+          const { data: verified, error: verifyError } = await supabase.functions.invoke('payments', {
+            body: { action: 'verify', booking_id: data.booking_id, ...response },
+          });
+          if (verifyError || verified?.error) {
+            setToast('Payment received — confirming with the server, give it a few seconds.');
+          } else {
+            setBookings((prev) => prev.map((b) =>
+              b.id === data.booking_id ? { ...b, payment_status: 'paid' } : b));
+            setToast('Payment confirmed. Slot booked!');
+          }
+          resolve(true);
+        },
+        modal: {
+          ondismiss: () => {
+            setToast('Payment not completed — your slot is held for 10 minutes. Pay from "Your slot" above.');
+            resolve(false);
+          },
+        },
+      });
+      rzp.on('payment.failed', () => {
+        setToast('Payment failed. The slot hold will be released.');
+        resolve(false);
+      });
+      rzp.open();
+    });
+  }
+
   async function confirmBooking() {
     const slotTime = confirmSlot;
     const err = bookingError(slotTime);
     if (err) { setToast(err); setConfirmSlot(null); return; }
+    if (settings.payments_enabled && live) {
+      setConfirmSlot(null);
+      try {
+        await payWithRazorpay({
+          action: 'create-order',
+          name: profile.name.trim(), room: normRoom(profile.room),
+          date: selectedDate, slot_time: slotTime,
+        });
+      } catch (e) { setToast(e.message); }
+      return;
+    }
     try {
       await insertBooking({
         date: selectedDate, slot_time: slotTime,
         student_name: profile.name.trim(), room_number: normRoom(profile.room),
         status: 'booked', label: null,
+        amount_paise: settings.payments_enabled ? settings.price_paise : 0,
+        payment_status: settings.payments_enabled ? 'paid' : 'free',
       });
       setConfirmSlot(null);
       setToast(`Booked ${fmtTime(slotTime)}–${fmtTime(toMinutes(slotTime) + 30)} ${dateOffset === 0 ? 'today' : 'tomorrow'}. Be there within 5 mins!`);
@@ -266,7 +348,7 @@ export default function App() {
 
   async function blockRange({ date, from, to, label }) {
     const targets = slots.filter((s) => toMinutes(s) >= toMinutes(from) && toMinutes(s) < toMinutes(to));
-    const taken = targets.filter((s) => bookings.some((b) => b.date === date && b.slot_time === s));
+    const taken = targets.filter((s) => visibleBookings.some((b) => b.date === date && b.slot_time === s));
     const free = targets.filter((s) => !taken.includes(s));
     for (const slot_time of free) {
       // Sequential inserts keep the unique (date, slot_time) guard meaningful.
@@ -426,7 +508,20 @@ export default function App() {
             <div key={b.id} className="mt-2 flex items-center gap-2 text-sm">
               <span className="flex-1">
                 <b>{b.date === todayKey ? 'Today' : 'Tomorrow'} · {fmtTime(b.slot_time)}–{fmtTime(toMinutes(b.slot_time) + 30)}</b>
+                {b.payment_status === 'paid' && <span className="ml-2 text-xs font-semibold text-emerald-400">✓ Paid {fmtPrice(b.amount_paise || settings.price_paise)}</span>}
+                {b.payment_status === 'pending' && <span className="ml-2 text-xs font-semibold text-amber-300">Payment pending</span>}
               </span>
+              {b.payment_status === 'pending' && live && (
+                <button
+                  onClick={async () => {
+                    try { await payWithRazorpay({ action: 'create-order', booking_id: b.id }); }
+                    catch (e) { setToast(e.message); }
+                  }}
+                  className="rounded-full bg-amber-500 px-3 py-1.5 text-xs font-bold text-black active:bg-amber-400"
+                >
+                  Pay {fmtPrice(settings.price_paise)}
+                </button>
+              )}
               <button
                 onClick={() => cancelBooking(b)}
                 className="rounded-full border border-red-500/40 px-3 py-1.5 text-xs font-semibold text-red-300 active:bg-red-500/10"
@@ -513,6 +608,8 @@ export default function App() {
                 {mine ? (
                   <>
                     <p className="flex items-center gap-1 font-semibold text-amber-300"><Check size={14} /> Your slot</p>
+                    {entry.payment_status === 'paid' && <p className="mt-0.5 text-xs font-medium text-emerald-400">✓ Paid {fmtPrice(entry.amount_paise || settings.price_paise)}</p>}
+                    {entry.payment_status === 'pending' && <p className="mt-0.5 text-xs font-medium text-amber-300">Payment pending — held 10 mins</p>}
                     <button
                       onClick={(e) => { e.stopPropagation(); cancelBooking(entry); }}
                       className="mt-2 rounded-full border border-red-500/40 px-3 py-1 text-xs font-semibold text-red-300 active:bg-red-500/10"
@@ -533,7 +630,11 @@ export default function App() {
                       <Lock size={13} className="shrink-0 text-zinc-500" />
                       <span className="truncate">{entry.student_name}</span>
                     </p>
-                    <p className="mt-0.5 text-xs text-zinc-500">Room {entry.room_number}</p>
+                    <p className="mt-0.5 text-xs text-zinc-500">
+                      Room {entry.room_number}
+                      {entry.payment_status === 'paid' && <span className="ml-1.5 font-medium text-emerald-400">✓ Paid</span>}
+                      {entry.payment_status === 'pending' && <span className="ml-1.5 font-medium text-amber-300">Paying…</span>}
+                    </p>
                     {admin && (
                       <AdminMiniButton danger onClick={() => cancelBooking(entry, { force: true })}>Force-clear</AdminMiniButton>
                     )}
@@ -563,7 +664,7 @@ export default function App() {
       <footer className="mt-6 flex items-start gap-2 text-xs leading-relaxed text-zinc-500">
         <CalendarDays size={15} className="mt-0.5 shrink-0" />
         <p>
-          Max {settings.max_slots_per_day} slot{settings.max_slots_per_day > 1 ? 's' : ''} per student per day, no back-to-back.
+          {settings.payments_enabled ? `${fmtPrice(settings.price_paise)} per 30-minute slot, paid online. ` : ''}Max {settings.max_slots_per_day} slot{settings.max_slots_per_day > 1 ? 's' : ''} per student per day, no back-to-back.
           Cancel up to 15 mins before. 5-minute no-show = admin can clear your slot.
           {' '}Tip: browser menu → <b className="text-zinc-300">Add to Home Screen</b> to install as an app.
         </p>
@@ -586,7 +687,7 @@ export default function App() {
       )}
       {showAdmin && admin && (
         <AdminSheet
-          bookings={bookings}
+          bookings={visibleBookings}
           settings={settings}
           blockedRooms={blockedRooms}
           todayKey={todayKey}
@@ -606,15 +707,22 @@ export default function App() {
             <p className="mt-1 text-2xl font-bold">{fmtTime(confirmSlot)} – {fmtTime(toMinutes(confirmSlot) + 30)}</p>
             <p className="mt-1 text-sm text-zinc-400">{profile.name} · Room {normRoom(profile.room)}</p>
           </div>
+          {settings.payments_enabled && (
+            <p className="mt-3 flex items-center justify-between rounded-2xl border border-line bg-black/30 px-4 py-3 text-sm">
+              <span className="text-zinc-400">Slot fee (30 mins)</span>
+              <b className="text-amber-400">{fmtPrice(settings.price_paise)}</b>
+            </p>
+          )}
           <p className="mt-3 text-xs leading-relaxed text-zinc-500">
             Be at the table within 5 minutes of the start or admin can clear the slot.
             You can cancel up to 15 minutes before it starts.
+            {settings.payments_enabled ? ' Payment is verified automatically; the slot is held for 10 minutes while you pay.' : ''}
           </p>
           <button
             onClick={confirmBooking}
             className="mt-4 w-full rounded-2xl bg-amber-500 py-3.5 font-bold text-black active:bg-amber-400"
           >
-            Book this slot
+            {settings.payments_enabled ? `Pay ${fmtPrice(settings.price_paise)} & book` : 'Book this slot'}
           </button>
           <button onClick={() => setConfirmSlot(null)} className="mt-2 w-full py-2 text-sm font-medium text-zinc-400">
             Not now
@@ -714,6 +822,9 @@ function ProfileSheet({ profile, onClose, onSave }) {
 
 function RulesSheet({ settings, onClose }) {
   const rules = [
+    ...(settings.payments_enabled
+      ? [[`${fmtPrice(settings.price_paise)} per slot`, 'Pay online when you book. Payment is verified automatically and your slot is held for 10 minutes while you pay.']]
+      : []),
     ['One table, 30-minute slots', `Slots run ${fmtTime(settings.open_time)} – ${fmtTime(settings.close_time)}, today and tomorrow only.`],
     [`Max ${settings.max_slots_per_day} slot${settings.max_slots_per_day > 1 ? 's' : ''} per day`, 'Per student, so everyone gets a turn.'],
     ['No back-to-back slots', 'Leave at least one slot gap between your bookings.'],
@@ -765,6 +876,8 @@ function PinSheet({ onClose, onUnlock }) {
 
 function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, dateOffset, onClose, onSaveSettings, onBlockRange, onToggleBan, onExitAdmin }) {
   const [maxSlots, setMaxSlots] = useState(settings.max_slots_per_day);
+  const [priceRupees, setPriceRupees] = useState(String((settings.price_paise ?? 100) / 100));
+  const [paymentsEnabled, setPaymentsEnabled] = useState(Boolean(settings.payments_enabled));
   const [openTime, setOpenTime] = useState(settings.open_time);
   const [closeTime, setCloseTime] = useState(settings.close_time);
   const [blockFrom, setBlockFrom] = useState('16:00');
@@ -776,6 +889,10 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
   const todayBooked = bookings.filter((b) => b.date === todayKey && b.status === 'booked').length;
   const tomorrowBooked = bookings.filter((b) => b.date !== todayKey && b.status === 'booked').length;
   const blockedCount = bookings.filter((b) => b.status === 'blocked').length;
+  const collectedToday = bookings
+    .filter((b) => b.date === todayKey && b.payment_status === 'paid')
+    .reduce((sum, b) => sum + (b.amount_paise || 0), 0);
+  const pendingPayments = bookings.filter((b) => b.payment_status === 'pending');
 
   return (
     <Sheet title="Admin dashboard" onClose={onClose}>
@@ -790,6 +907,16 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
       <p className="mt-3 text-xs leading-relaxed text-zinc-500">
         Force-clear a no-show or unblock a slot with the buttons on its card in the grid.
       </p>
+      <div className="mt-3 flex items-center justify-between rounded-2xl border border-line bg-black/30 p-3.5 text-sm">
+        <span>Collected today</span>
+        <b className="text-emerald-400">{fmtPrice(collectedToday)}</b>
+      </div>
+      {pendingPayments.length > 0 && (
+        <p className="mt-2 text-xs text-amber-300">
+          {pendingPayments.length} payment{pendingPayments.length > 1 ? 's' : ''} in progress (holds expire in 10 mins):{' '}
+          {pendingPayments.map((b) => `${b.student_name} · Room ${b.room_number} · ${fmtTime(b.slot_time)}`).join(', ')}
+        </p>
+      )}
 
       <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">Booking settings</h3>
       <div className="mt-3 flex items-center justify-between rounded-2xl border border-line bg-black/30 p-3.5">
@@ -816,10 +943,36 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
           <input type="time" step="1800" value={closeTime} onChange={(e) => setCloseTime(e.target.value)} className="mt-1 w-full bg-transparent text-base font-semibold text-white outline-none" />
         </label>
       </div>
+      <div className="mt-2 flex items-center justify-between rounded-2xl border border-line bg-black/30 p-3.5">
+        <span className="text-sm">
+          Online payment (Razorpay)
+          <span className="block text-xs text-zinc-500">Auto-verified; slot held 10 mins while paying</span>
+        </span>
+        <button
+          onClick={() => setPaymentsEnabled((v) => !v)}
+          aria-label="Toggle online payments"
+          className={`relative h-8 w-14 shrink-0 rounded-full transition ${paymentsEnabled ? 'bg-amber-500' : 'bg-zinc-700'}`}
+        >
+          <span className={`absolute top-1 h-6 w-6 rounded-full bg-white transition-all ${paymentsEnabled ? 'left-7' : 'left-1'}`} />
+        </button>
+      </div>
+      <label className="mt-2 flex items-center justify-between rounded-2xl border border-line bg-black/30 p-3.5 text-sm">
+        Price per 30-min slot (₹)
+        <input
+          type="number" min="0" step="1" inputMode="numeric"
+          value={priceRupees}
+          onChange={(e) => setPriceRupees(e.target.value)}
+          className="w-20 rounded-xl border border-line bg-black/40 px-3 py-2 text-right font-bold outline-none focus:border-amber-500/70"
+        />
+      </label>
       <button
         onClick={() => {
           if (toMinutes(closeTime) <= toMinutes(openTime)) return;
-          onSaveSettings({ max_slots_per_day: maxSlots, open_time: openTime, close_time: closeTime });
+          onSaveSettings({
+            max_slots_per_day: maxSlots, open_time: openTime, close_time: closeTime,
+            price_paise: Math.max(0, Math.round((parseFloat(priceRupees) || 0) * 100)),
+            payments_enabled: paymentsEnabled,
+          });
         }}
         className="mt-3 w-full rounded-2xl bg-amber-500 py-3 font-bold text-black active:bg-amber-400"
       >

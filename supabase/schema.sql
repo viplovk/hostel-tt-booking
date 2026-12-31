@@ -23,6 +23,13 @@ create table if not exists public.bookings (
   room_number text,
   status text not null default 'booked' check (status in ('booked', 'blocked')),
   label text,
+  -- Razorpay payment (amount in paise; 100 = ₹1)
+  amount_paise int not null default 0,
+  payment_status text not null default 'free'
+    check (payment_status in ('free', 'pending', 'paid', 'failed', 'refunded')),
+  razorpay_order_id text,
+  razorpay_payment_id text,
+  paid_at timestamptz,
   created_at timestamptz not null default now(),
   check (
     (status = 'booked' and student_name is not null and room_number is not null)
@@ -44,6 +51,8 @@ create table if not exists public.settings (
   max_slots_per_day int not null default 1 check (max_slots_per_day in (1, 2)),
   open_time time not null default '06:00',
   close_time time not null default '23:00',
+  price_paise int not null default 100 check (price_paise >= 0),
+  payments_enabled boolean not null default false,
   updated_at timestamptz not null default now()
 );
 insert into public.settings (id) values (1) on conflict (id) do nothing;
@@ -77,6 +86,9 @@ create policy "students can book" on public.bookings
   for insert
   with check (
     status = 'booked'
+    and payment_status = 'free'
+    -- Paid bookings are created only by the payments Edge Function.
+    and exists (select 1 from public.settings s where s.id = 1 and s.payments_enabled = false)
     and date in (current_date, current_date + 1)
     and (date > current_date or slot_time > localtime)
     and not exists (
