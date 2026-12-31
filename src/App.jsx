@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban, CalendarDays, Check, ChevronRight, CircleHelp, Clock, Crown, DoorOpen,
   Lock, Shield, ShieldOff, Timer, Trash2, User, Wifi, WifiOff, Wrench, X,
@@ -209,20 +209,21 @@ export default function App() {
   const selectedDate = dateKey(addDays(now, dateOffset));
   const todayKey = dateKey(now);
 
-  // Overnight hours supported: close <= open means "next morning"
-  // (e.g. open 06:00, close 03:00 -> slots 06:00 ... 23:30, 00:00 ... 02:30).
+  // Calendar-day hours: close <= open means the day wraps past midnight in
+  // simple calendar terms. E.g. open 06:00, close 03:00 -> each date shows
+  // 12:00 AM-3:00 AM, closed 3-6 AM, then 6:00 AM-12:00 AM.
   const overnight = toMinutes(settings.close_time) <= toMinutes(settings.open_time);
-  const slotDT = (date, slotTime) => {
-    const d = slotDateTime(date, slotTime);
-    if (overnight && toMinutes(slotTime) < toMinutes(settings.open_time)) d.setDate(d.getDate() + 1);
-    return d;
-  };
+  const slotDT = (date, slotTime) => slotDateTime(date, slotTime);
   const slots = useMemo(() => {
     const list = [];
     const start = toMinutes(settings.open_time);
-    let end = toMinutes(settings.close_time);
-    if (end <= start) end += 1440;
-    for (let m = start; m + 30 <= end; m += 30) list.push(toTime(m % 1440));
+    const end = toMinutes(settings.close_time);
+    if (end <= start) {
+      for (let m = 0; m + 30 <= end; m += 30) list.push(toTime(m));
+      for (let m = start; m + 30 <= 1440; m += 30) list.push(toTime(m));
+    } else {
+      for (let m = start; m + 30 <= end; m += 30) list.push(toTime(m));
+    }
     return list;
   }, [settings.open_time, settings.close_time]);
 
@@ -243,9 +244,7 @@ export default function App() {
     .sort((a, b) => slotDT(a.date, a.slot_time) - slotDT(b.date, b.slot_time));
 
   const nowMins = now.getHours() * 60 + now.getMinutes();
-  const sessionDate = overnight && nowMins < toMinutes(settings.open_time)
-    ? dateKey(addDays(now, -1))
-    : todayKey;
+  const sessionDate = todayKey;
   const currentSlot = slots.find((s) => {
     const start = slotDT(sessionDate, s).getTime();
     return start <= now.getTime() && now.getTime() < start + 30 * 60000;
@@ -276,8 +275,7 @@ export default function App() {
     if (mineThatDay.length >= settings.max_slots_per_day) {
       return `Max ${settings.max_slots_per_day} slot${settings.max_slots_per_day > 1 ? 's' : ''} per student per day. Cancel your other slot first.`;
     }
-    const slotIndex = slots.indexOf(slotTime);
-    if (mineThatDay.some((b) => Math.abs(slots.indexOf(b.slot_time) - slotIndex) === 1)) {
+    if (mineThatDay.some((b) => Math.abs(toMinutes(b.slot_time) - toMinutes(slotTime)) === 30)) {
       return 'No back-to-back slots — leave at least one slot gap.';
     }
     return null;
@@ -405,14 +403,12 @@ export default function App() {
   }
 
   async function blockRange({ date, from, to, label }) {
-    const norm = (t) => {
-      const m = toMinutes(t);
-      return overnight && m < toMinutes(settings.open_time) ? m + 1440 : m;
-    };
-    let fromM = norm(from);
-    let toM = norm(to);
-    if (toM <= fromM) toM += 1440;
-    const targets = slots.filter((s) => norm(s) >= fromM && norm(s) < toM);
+    const fromM = toMinutes(from);
+    const toM = toMinutes(to);
+    const targets = slots.filter((s) => {
+      const m = toMinutes(s);
+      return toM > fromM ? m >= fromM && m < toM : m >= fromM || m < toM;
+    });
     const taken = targets.filter((s) => visibleBookings.some((b) => b.date === date && b.slot_time === s));
     const free = targets.filter((s) => !taken.includes(s));
     for (const slot_time of free) {
@@ -531,7 +527,9 @@ export default function App() {
           <p className="mt-2 text-base font-semibold">
             Table closed now
             <span className="block text-sm font-normal text-zinc-400">
-              Open {fmtTime(settings.open_time)} – {fmtTime(settings.close_time)}{overnight ? ' (next morning)' : ''} · book ahead below.
+              {overnight
+                ? `Open 12:00 AM – ${fmtTime(settings.close_time)} and ${fmtTime(settings.open_time)} – 12:00 AM · closed ${fmtTime(settings.close_time)} – ${fmtTime(settings.open_time)}`
+                : `Open ${fmtTime(settings.open_time)} – ${fmtTime(settings.close_time)}`} · book ahead below.
             </span>
           </p>
         )}
@@ -639,13 +637,24 @@ export default function App() {
 
       {/* Slot grid */}
       <main className="mt-3 grid grid-cols-2 gap-2.5">
-        {visibleSlots.map((slotTime) => {
+        {visibleSlots.map((slotTime, slotIdx) => {
           const entry = bySlot.get(slotTime);
           const started = slotDT(selectedDate, slotTime) <= now;
           const ended = slotDT(selectedDate, slotTime).getTime() + 30 * 60000 <= now.getTime();
           const mine = isMine(entry);
           const isCurrent = selectedDate === sessionDate && slotTime === currentSlot;
+          const showClosedDivider = overnight && filter === 'all' && slotIdx > 0 &&
+            toMinutes(visibleSlots[slotIdx - 1]) < toMinutes(settings.close_time) &&
+            toMinutes(slotTime) >= toMinutes(settings.open_time);
           return (
+            <Fragment key={slotTime}>
+            {showClosedDivider && (
+              <div className="col-span-2 flex items-center gap-3 py-1 text-[11px] font-semibold uppercase tracking-widest text-zinc-600">
+                <span className="h-px flex-1 bg-line" />
+                Closed {fmtTime(settings.close_time)} – {fmtTime(settings.open_time)}
+                <span className="h-px flex-1 bg-line" />
+              </div>
+            )}
             <div
               key={slotTime}
               role={!entry && !started ? 'button' : undefined}
@@ -724,6 +733,7 @@ export default function App() {
                 )}
               </div>
             </div>
+            </Fragment>
           );
         })}
         {visibleSlots.length === 0 && (
@@ -1244,9 +1254,10 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
       </button>
       {settingsError && <p className="mt-2 text-center text-sm text-red-300">{settingsError}</p>}
       <p className="mt-2 text-xs leading-relaxed text-zinc-500">
-        Overnight hours work: close earlier than open (e.g. 6:00 AM → 3:00 AM) means
-        the table stays open past midnight, and after-midnight slots appear at the end of
-        each day&apos;s grid.
+        Past-midnight hours work the simple calendar way: close earlier than open
+        (e.g. 6:00 AM → 3:00 AM) means each day shows 12:00–3:00 AM slots first,
+        closed 3:00–6:00 AM, then 6:00 AM–12:00 AM. Tonight after midnight is
+        booked under tomorrow&apos;s date.
       </p>
 
       <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">

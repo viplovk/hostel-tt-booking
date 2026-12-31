@@ -99,16 +99,8 @@ create policy "students can book" on public.bookings
                     where s.id = 1 and s.payments_enabled = true and s.payment_method = 'upi'))
     )
     and date in (current_date, current_date + 1)
-    and (
-      date > current_date
-      or slot_time > localtime
-      -- overnight hours: after-midnight slot booked in the evening session
-      or exists (
-        select 1 from public.settings s
-        where s.id = 1 and s.close_time <= s.open_time
-          and bookings.slot_time < s.open_time
-      )
-    )
+    -- calendar-day hours: after midnight belongs to the next date
+    and (date > current_date or slot_time > localtime)
     and not exists (
       select 1 from public.blocked_rooms br
       where upper(br.room_number) = upper(bookings.room_number)
