@@ -930,9 +930,9 @@ function ProfileSheet({ profile, onClose, onSave }) {
         Shown on your booked slots so others know who has the table. Saved on this device.
       </p>
       <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Name</label>
-      <input className={`${inputCls} mt-1.5`} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Viplov" autoComplete="name" />
+      <input className={`${inputCls} mt-1.5`} value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" />
       <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Hostel room number</label>
-      <input className={`${inputCls} mt-1.5`} value={room} onChange={(e) => setRoom(e.target.value)} placeholder="e.g. 214" autoComplete="off" />
+      <input className={`${inputCls} mt-1.5`} value={room} onChange={(e) => setRoom(e.target.value)} autoComplete="off" />
       <button
         disabled={!valid}
         onClick={() => onSave({ name: name.trim(), room: normRoom(room) })}
