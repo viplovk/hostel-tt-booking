@@ -4,6 +4,7 @@ import {
   Lock, Shield, ShieldOff, Timer, Trash2, User, Wifi, WifiOff, Wrench, X,
 } from 'lucide-react';
 import { ADMIN_PIN, isSupabaseConfigured, supabase } from './lib/supabase.js';
+import QRCode from 'react-qr-code';
 
 /* ---------------------------------- helpers --------------------------------- */
 
@@ -36,6 +37,7 @@ function save(key, value) {
 const DEFAULT_SETTINGS = {
   max_slots_per_day: 1, open_time: '06:00', close_time: '23:00',
   price_paise: 100, payments_enabled: false,
+  payment_method: 'upi', upi_id: '9958381701@mbk', payee_name: 'Hostel TT',
 };
 const fmtPrice = (paise) => (paise % 100 === 0 ? `₹${paise / 100}` : `₹${(paise / 100).toFixed(2)}`);
 
@@ -93,12 +95,22 @@ export default function App() {
   const [showPin, setShowPin] = useState(false);
   const [showAdmin, setShowAdmin] = useState(false);
   const [confirmSlot, setConfirmSlot] = useState(null); // slot_time string
+  const [paySheet, setPaySheet] = useState(null); // { bookingId, date, slotTime }
   const pendingSlot = useRef(null);
 
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(t);
   }, []);
+
+  useEffect(() => {
+    if (!live) return;
+    bookings
+      .filter((b) => b.payment_status === 'pending' && b.created_at &&
+        Date.now() - new Date(b.created_at).getTime() > 10 * 60000)
+      .forEach((b) => deleteBooking(b.id).catch(() => {}));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live]);
 
   useEffect(() => {
     if (!toast) return;
@@ -134,6 +146,9 @@ export default function App() {
           close_time: s.data.close_time.slice(0, 5),
           price_paise: s.data.price_paise ?? 100,
           payments_enabled: Boolean(s.data.payments_enabled),
+          payment_method: s.data.payment_method || 'upi',
+          upi_id: s.data.upi_id || '',
+          payee_name: s.data.payee_name || 'Hostel TT',
         });
       }
       if (r.data) setBlockedRooms(r.data.map((x) => x.room_number));
@@ -161,11 +176,21 @@ export default function App() {
     if (live) {
       const { data, error } = await supabase.from('bookings').insert(entry).select().single();
       if (error) throw error;
-      setBookings((prev) => [...prev.filter((b) => b.id !== data.id),
-        { ...data, slot_time: data.slot_time.slice(0, 5) }]);
-    } else {
-      setBookings((prev) => [...prev, { ...entry, id: uid() }]);
+      const created = { ...data, slot_time: data.slot_time.slice(0, 5) };
+      setBookings((prev) => [...prev.filter((b) => b.id !== created.id), created]);
+      return created;
     }
+    const created = { ...entry, id: uid(), created_at: new Date().toISOString() };
+    setBookings((prev) => [...prev, created]);
+    return created;
+  }
+
+  async function updateBooking(id, patch) {
+    if (live) {
+      const { error } = await supabase.from('bookings').update(patch).eq('id', id);
+      if (error) throw error;
+    }
+    setBookings((prev) => prev.map((b) => (b.id === id ? { ...b, ...patch } : b)));
   }
 
   async function deleteBooking(id) {
@@ -307,7 +332,7 @@ export default function App() {
     const slotTime = confirmSlot;
     const err = bookingError(slotTime);
     if (err) { setToast(err); setConfirmSlot(null); return; }
-    if (settings.payments_enabled && live) {
+    if (settings.payments_enabled && settings.payment_method === 'razorpay' && live) {
       setConfirmSlot(null);
       try {
         await payWithRazorpay({
@@ -318,13 +343,30 @@ export default function App() {
       } catch (e) { setToast(e.message); }
       return;
     }
+    if (settings.payments_enabled && settings.payment_method === 'upi') {
+      // Reserve the slot as a 10-minute hold, then show the UPI pay sheet.
+      try {
+        const hold = await insertBooking({
+          date: selectedDate, slot_time: slotTime,
+          student_name: profile.name.trim(), room_number: normRoom(profile.room),
+          status: 'booked', label: null,
+          amount_paise: settings.price_paise, payment_status: 'pending',
+        });
+        setConfirmSlot(null);
+        setPaySheet({ bookingId: hold.id, date: selectedDate, slotTime });
+      } catch (e) {
+        setConfirmSlot(null);
+        setToast(e?.code === '23505' ? 'That slot was just taken.' : 'Could not reserve the slot. Try again.');
+      }
+      return;
+    }
     try {
       await insertBooking({
         date: selectedDate, slot_time: slotTime,
         student_name: profile.name.trim(), room_number: normRoom(profile.room),
         status: 'booked', label: null,
         amount_paise: settings.payments_enabled ? settings.price_paise : 0,
-        payment_status: settings.payments_enabled ? 'paid' : 'free',
+        payment_status: settings.payments_enabled && settings.payment_method === 'razorpay' ? 'paid' : 'free',
       });
       setConfirmSlot(null);
       setToast(`Booked ${fmtTime(slotTime)}–${fmtTime(toMinutes(slotTime) + 30)} ${dateOffset === 0 ? 'today' : 'tomorrow'}. Be there within 5 mins!`);
@@ -510,12 +552,17 @@ export default function App() {
                 <b>{b.date === todayKey ? 'Today' : 'Tomorrow'} · {fmtTime(b.slot_time)}–{fmtTime(toMinutes(b.slot_time) + 30)}</b>
                 {b.payment_status === 'paid' && <span className="ml-2 text-xs font-semibold text-emerald-400">✓ Paid {fmtPrice(b.amount_paise || settings.price_paise)}</span>}
                 {b.payment_status === 'pending' && <span className="ml-2 text-xs font-semibold text-amber-300">Payment pending</span>}
+                {b.payment_status === 'claimed' && <span className="ml-2 text-xs font-semibold text-sky-300">Payment claimed — verifying</span>}
               </span>
-              {b.payment_status === 'pending' && live && (
+              {b.payment_status === 'pending' && (
                 <button
                   onClick={async () => {
-                    try { await payWithRazorpay({ action: 'create-order', booking_id: b.id }); }
-                    catch (e) { setToast(e.message); }
+                    if (settings.payment_method === 'upi') {
+                      setPaySheet({ bookingId: b.id, date: b.date, slotTime: b.slot_time });
+                    } else if (live) {
+                      try { await payWithRazorpay({ action: 'create-order', booking_id: b.id }); }
+                      catch (e) { setToast(e.message); }
+                    }
                   }}
                   className="rounded-full bg-amber-500 px-3 py-1.5 text-xs font-bold text-black active:bg-amber-400"
                 >
@@ -610,6 +657,7 @@ export default function App() {
                     <p className="flex items-center gap-1 font-semibold text-amber-300"><Check size={14} /> Your slot</p>
                     {entry.payment_status === 'paid' && <p className="mt-0.5 text-xs font-medium text-emerald-400">✓ Paid {fmtPrice(entry.amount_paise || settings.price_paise)}</p>}
                     {entry.payment_status === 'pending' && <p className="mt-0.5 text-xs font-medium text-amber-300">Payment pending — held 10 mins</p>}
+                    {entry.payment_status === 'claimed' && <p className="mt-0.5 text-xs font-medium text-sky-300">Payment claimed — admin verifying</p>}
                     <button
                       onClick={(e) => { e.stopPropagation(); cancelBooking(entry); }}
                       className="mt-2 rounded-full border border-red-500/40 px-3 py-1 text-xs font-semibold text-red-300 active:bg-red-500/10"
@@ -634,6 +682,7 @@ export default function App() {
                       Room {entry.room_number}
                       {entry.payment_status === 'paid' && <span className="ml-1.5 font-medium text-emerald-400">✓ Paid</span>}
                       {entry.payment_status === 'pending' && <span className="ml-1.5 font-medium text-amber-300">Paying…</span>}
+                      {entry.payment_status === 'claimed' && <span className="ml-1.5 font-medium text-sky-300">Claimed</span>}
                     </p>
                     {admin && (
                       <AdminMiniButton danger onClick={() => cancelBooking(entry, { force: true })}>Force-clear</AdminMiniButton>
@@ -697,6 +746,18 @@ export default function App() {
           onSaveSettings={saveSettings}
           onBlockRange={blockRange}
           onToggleBan={toggleBan}
+          onVerifyPayment={async (b) => {
+            try {
+              await updateBooking(b.id, { payment_status: 'paid', paid_at: new Date().toISOString() });
+              setToast(`Marked paid: ${b.student_name} · Room ${b.room_number}.`);
+            } catch { setToast('Could not mark paid. Try again.'); }
+          }}
+          onRejectPayment={async (b) => {
+            try {
+              await deleteBooking(b.id);
+              setToast(`Rejected and cleared: ${b.student_name} · Room ${b.room_number}.`);
+            } catch { setToast('Could not clear that booking. Try again.'); }
+          }}
           onExitAdmin={() => { setAdmin(false); setShowAdmin(false); setToast('Admin mode off.'); }}
         />
       )}
@@ -716,18 +777,48 @@ export default function App() {
           <p className="mt-3 text-xs leading-relaxed text-zinc-500">
             Be at the table within 5 minutes of the start or admin can clear the slot.
             You can cancel up to 15 minutes before it starts.
-            {settings.payments_enabled ? ' Payment is verified automatically; the slot is held for 10 minutes while you pay.' : ''}
+            {settings.payments_enabled
+              ? settings.payment_method === 'upi'
+                ? ' Your slot is held for 10 minutes while you pay by UPI.'
+                : ' Payment is verified automatically; the slot is held for 10 minutes while you pay.'
+              : ''}
           </p>
           <button
             onClick={confirmBooking}
             className="mt-4 w-full rounded-2xl bg-amber-500 py-3.5 font-bold text-black active:bg-amber-400"
           >
-            {settings.payments_enabled ? `Pay ${fmtPrice(settings.price_paise)} & book` : 'Book this slot'}
+            {settings.payments_enabled
+              ? settings.payment_method === 'upi'
+                ? `Hold slot & pay ${fmtPrice(settings.price_paise)}`
+                : `Pay ${fmtPrice(settings.price_paise)} & book`
+              : 'Book this slot'}
           </button>
           <button onClick={() => setConfirmSlot(null)} className="mt-2 w-full py-2 text-sm font-medium text-zinc-400">
             Not now
           </button>
         </Sheet>
+      )}
+
+      {paySheet && (
+        <UpiPaySheet
+          settings={settings}
+          profile={profile}
+          paySheet={paySheet}
+          onClose={() => {
+            setPaySheet(null);
+            setToast('Slot held for 10 minutes — pay from "Your slot" above before it expires.');
+          }}
+          onPaid={async (utr) => {
+            try {
+              await updateBooking(paySheet.bookingId, {
+                payment_status: 'claimed',
+                payment_ref: utr || null,
+              });
+              setPaySheet(null);
+              setToast('Payment claimed! Admin will verify and mark it paid.');
+            } catch { setToast('Could not save your payment claim. Try again.'); }
+          }}
+        />
       )}
 
       {toast && (
@@ -823,7 +914,9 @@ function ProfileSheet({ profile, onClose, onSave }) {
 function RulesSheet({ settings, onClose }) {
   const rules = [
     ...(settings.payments_enabled
-      ? [[`${fmtPrice(settings.price_paise)} per slot`, 'Pay online when you book. Payment is verified automatically and your slot is held for 10 minutes while you pay.']]
+      ? [[`${fmtPrice(settings.price_paise)} per slot`, settings.payment_method === 'upi'
+          ? 'Pay by UPI when you book — your slot is held for 10 minutes while you pay, then admin verifies it.'
+          : 'Pay online when you book. Payment is verified automatically and your slot is held for 10 minutes while you pay.']]
       : []),
     ['One table, 30-minute slots', `Slots run ${fmtTime(settings.open_time)} – ${fmtTime(settings.close_time)}, today and tomorrow only.`],
     [`Max ${settings.max_slots_per_day} slot${settings.max_slots_per_day > 1 ? 's' : ''} per day`, 'Per student, so everyone gets a turn.'],
@@ -874,10 +967,77 @@ function PinSheet({ onClose, onUnlock }) {
   );
 }
 
-function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, dateOffset, onClose, onSaveSettings, onBlockRange, onToggleBan, onExitAdmin }) {
+function UpiPaySheet({ settings, profile, paySheet, onClose, onPaid }) {
+  const [utr, setUtr] = useState('');
+  const [copied, setCopied] = useState(false);
+  const amount = (settings.price_paise / 100).toFixed(2);
+  const note = `TT ${paySheet.date} ${fmtTime(paySheet.slotTime)} Room ${normRoom(profile?.room)}`;
+  const upiUrl =
+    `upi://pay?pa=${encodeURIComponent(settings.upi_id)}` +
+    `&pn=${encodeURIComponent(settings.payee_name || 'Hostel TT')}` +
+    `&am=${amount}&cu=INR&tn=${encodeURIComponent(note)}`;
+  return (
+    <Sheet title={`Pay ${fmtPrice(settings.price_paise)} by UPI`} onClose={onClose}>
+      <p className="text-center text-sm text-zinc-400">
+        {paySheet.date} · {fmtTime(paySheet.slotTime)}–{fmtTime(toMinutes(paySheet.slotTime) + 30)}
+        {' '}· slot held for 10 minutes
+      </p>
+      <div className="mx-auto mt-4 w-fit rounded-3xl bg-white p-4">
+        <QRCode value={upiUrl} size={196} />
+      </div>
+      <p className="mt-3 text-center text-sm">
+        <span className="text-zinc-400">Pay to </span>
+        <b>{settings.upi_id}</b>
+        <button
+          onClick={() => {
+            navigator.clipboard?.writeText(settings.upi_id).catch(() => {});
+            setCopied(true);
+          }}
+          className="ml-2 rounded-full border border-line px-2.5 py-1 text-xs font-semibold text-zinc-300 active:bg-zinc-900"
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </p>
+      <a
+        href={upiUrl}
+        className="mt-4 block w-full rounded-2xl bg-amber-500 py-3.5 text-center font-bold text-black active:bg-amber-400"
+      >
+        Pay {fmtPrice(settings.price_paise)} in UPI app
+      </a>
+      <p className="mt-2 text-center text-xs text-zinc-500">
+        Opens GPay / PhonePe / Paytm with amount &amp; note filled. Or scan the QR from another phone.
+      </p>
+      <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">
+        UTR / reference no. (optional, helps admin verify)
+      </label>
+      <input
+        className={`${inputCls} mt-1.5`}
+        value={utr}
+        onChange={(e) => setUtr(e.target.value.trim())}
+        placeholder="e.g. 512345678901"
+        inputMode="numeric"
+        autoComplete="off"
+      />
+      <button
+        onClick={() => onPaid(utr)}
+        className="mt-4 w-full rounded-2xl border border-emerald-500/50 py-3.5 font-bold text-emerald-300 active:bg-emerald-500/10"
+      >
+        I&apos;ve paid — confirm my slot
+      </button>
+      <button onClick={onClose} className="mt-2 w-full py-2 text-sm font-medium text-zinc-400">
+        Pay later (within 10 mins)
+      </button>
+    </Sheet>
+  );
+}
+
+function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, dateOffset, onClose, onSaveSettings, onBlockRange, onToggleBan, onVerifyPayment, onRejectPayment, onExitAdmin }) {
   const [maxSlots, setMaxSlots] = useState(settings.max_slots_per_day);
   const [priceRupees, setPriceRupees] = useState(String((settings.price_paise ?? 100) / 100));
   const [paymentsEnabled, setPaymentsEnabled] = useState(Boolean(settings.payments_enabled));
+  const [paymentMethod, setPaymentMethod] = useState(settings.payment_method || 'upi');
+  const [upiId, setUpiId] = useState(settings.upi_id || '');
+  const [payeeName, setPayeeName] = useState(settings.payee_name || 'Hostel TT');
   const [openTime, setOpenTime] = useState(settings.open_time);
   const [closeTime, setCloseTime] = useState(settings.close_time);
   const [blockFrom, setBlockFrom] = useState('16:00');
@@ -893,6 +1053,9 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
     .filter((b) => b.date === todayKey && b.payment_status === 'paid')
     .reduce((sum, b) => sum + (b.amount_paise || 0), 0);
   const pendingPayments = bookings.filter((b) => b.payment_status === 'pending');
+  const claimedPayments = bookings
+    .filter((b) => b.payment_status === 'claimed')
+    .sort((a, b) => `${a.date}${a.slot_time}`.localeCompare(`${b.date}${b.slot_time}`));
 
   return (
     <Sheet title="Admin dashboard" onClose={onClose}>
@@ -916,6 +1079,43 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
           {pendingPayments.length} payment{pendingPayments.length > 1 ? 's' : ''} in progress (holds expire in 10 mins):{' '}
           {pendingPayments.map((b) => `${b.student_name} · Room ${b.room_number} · ${fmtTime(b.slot_time)}`).join(', ')}
         </p>
+      )}
+
+      {claimedPayments.length > 0 && (
+        <>
+          <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">
+            Verify UPI payments ({claimedPayments.length})
+          </h3>
+          <p className="mt-1 text-xs text-zinc-500">Match each claim against your UPI app notifications, then mark paid.</p>
+          <ul className="mt-3 space-y-2">
+            {claimedPayments.map((b) => (
+              <li key={b.id} className="rounded-2xl border border-sky-500/30 bg-sky-500/5 p-3.5 text-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <b>{b.student_name} · Room {b.room_number}</b>
+                  <span className="font-bold text-amber-400">{fmtPrice(b.amount_paise || settings.price_paise)}</span>
+                </div>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  {b.date === todayKey ? 'Today' : b.date} · {fmtTime(b.slot_time)}
+                  {b.payment_ref ? ` · UTR ${b.payment_ref}` : ' · no UTR given'}
+                </p>
+                <div className="mt-2.5 flex gap-2">
+                  <button
+                    onClick={() => onVerifyPayment(b)}
+                    className="flex-1 rounded-xl bg-emerald-500 py-2 text-sm font-bold text-black active:bg-emerald-400"
+                  >
+                    ✓ Mark paid
+                  </button>
+                  <button
+                    onClick={() => onRejectPayment(b)}
+                    className="flex-1 rounded-xl border border-red-500/40 py-2 text-sm font-semibold text-red-300 active:bg-red-500/10"
+                  >
+                    Not received — clear
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
 
       <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">Booking settings</h3>
@@ -945,8 +1145,8 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
       </div>
       <div className="mt-2 flex items-center justify-between rounded-2xl border border-line bg-black/30 p-3.5">
         <span className="text-sm">
-          Online payment (Razorpay)
-          <span className="block text-xs text-zinc-500">Auto-verified; slot held 10 mins while paying</span>
+          Online payment
+          <span className="block text-xs text-zinc-500">Slot held 10 mins while paying</span>
         </span>
         <button
           onClick={() => setPaymentsEnabled((v) => !v)}
@@ -956,6 +1156,40 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
           <span className={`absolute top-1 h-6 w-6 rounded-full bg-white transition-all ${paymentsEnabled ? 'left-7' : 'left-1'}`} />
         </button>
       </div>
+      <div className="mt-2 grid grid-cols-2 gap-1 rounded-2xl border border-line bg-black/30 p-1">
+        {[['upi', 'UPI to my ID'], ['razorpay', 'Razorpay auto']].map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => setPaymentMethod(key)}
+            className={`rounded-xl px-3 py-2 text-sm font-semibold ${paymentMethod === key ? 'bg-amber-500 text-black' : 'text-zinc-400 active:bg-zinc-900'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {paymentMethod === 'upi' && (
+        <>
+          <label className="mt-2 block rounded-2xl border border-line bg-black/30 p-3.5 text-xs text-zinc-500">
+            Your UPI ID (money lands here)
+            <input
+              value={upiId}
+              onChange={(e) => setUpiId(e.target.value.trim())}
+              placeholder="yourname@okbank"
+              className="mt-1 w-full bg-transparent text-base font-semibold text-white outline-none"
+              autoComplete="off"
+            />
+          </label>
+          <label className="mt-2 block rounded-2xl border border-line bg-black/30 p-3.5 text-xs text-zinc-500">
+            Payee name shown in UPI apps
+            <input
+              value={payeeName}
+              onChange={(e) => setPayeeName(e.target.value)}
+              className="mt-1 w-full bg-transparent text-base font-semibold text-white outline-none"
+              autoComplete="off"
+            />
+          </label>
+        </>
+      )}
       <label className="mt-2 flex items-center justify-between rounded-2xl border border-line bg-black/30 p-3.5 text-sm">
         Price per 30-min slot (₹)
         <input
@@ -972,6 +1206,9 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
             max_slots_per_day: maxSlots, open_time: openTime, close_time: closeTime,
             price_paise: Math.max(0, Math.round((parseFloat(priceRupees) || 0) * 100)),
             payments_enabled: paymentsEnabled,
+            payment_method: paymentMethod,
+            upi_id: upiId,
+            payee_name: payeeName.trim() || 'Hostel TT',
           });
         }}
         className="mt-3 w-full rounded-2xl bg-amber-500 py-3 font-bold text-black active:bg-amber-400"

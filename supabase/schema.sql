@@ -26,7 +26,8 @@ create table if not exists public.bookings (
   -- Razorpay payment (amount in paise; 100 = ₹1)
   amount_paise int not null default 0,
   payment_status text not null default 'free'
-    check (payment_status in ('free', 'pending', 'paid', 'failed', 'refunded')),
+    check (payment_status in ('free', 'pending', 'claimed', 'paid', 'failed', 'refunded')),
+  payment_ref text,
   razorpay_order_id text,
   razorpay_payment_id text,
   paid_at timestamptz,
@@ -53,6 +54,9 @@ create table if not exists public.settings (
   close_time time not null default '23:00',
   price_paise int not null default 100 check (price_paise >= 0),
   payments_enabled boolean not null default false,
+  payment_method text not null default 'upi' check (payment_method in ('upi', 'razorpay')),
+  upi_id text not null default '',
+  payee_name text not null default 'Hostel TT',
   updated_at timestamptz not null default now()
 );
 insert into public.settings (id) values (1) on conflict (id) do nothing;
@@ -86,9 +90,14 @@ create policy "students can book" on public.bookings
   for insert
   with check (
     status = 'booked'
-    and payment_status = 'free'
-    -- Paid bookings are created only by the payments Edge Function.
-    and exists (select 1 from public.settings s where s.id = 1 and s.payments_enabled = false)
+    and (
+      (payment_status = 'free'
+        and exists (select 1 from public.settings s where s.id = 1 and s.payments_enabled = false))
+      or
+      (payment_status = 'pending'
+        and exists (select 1 from public.settings s
+                    where s.id = 1 and s.payments_enabled = true and s.payment_method = 'upi'))
+    )
     and date in (current_date, current_date + 1)
     and (date > current_date or slot_time > localtime)
     and not exists (
@@ -105,6 +114,7 @@ create policy "students can book" on public.bookings
 -- these policies to `using (auth.jwt() ->> 'email' = 'you@example.com')`
 -- (and scope booking deletes to the owner's room/name).
 create policy "cancel or clear bookings" on public.bookings for delete using (true);
+create policy "update bookings" on public.bookings for update using (true) with check (true);
 create policy "admin can block slots" on public.bookings
   for insert with check (status = 'blocked');
 create policy "admin can update settings" on public.settings
