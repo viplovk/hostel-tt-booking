@@ -8,6 +8,10 @@ Mobile-first, minimalist booking for the hostel table tennis table. One table,
 ## Features
 
 - **Currently Playing banner** — who has the table right now + live countdown.
+- **Student login** — name + room + 4-digit PIN profile, stays logged in on
+  that browser, same PIN works on any phone. Only real hostel rooms are
+  accepted (101–132, 201–230, 301–330); anything else gets
+  "Write a valid room number of this hostel only".
 - **Today / Tomorrow tabs**, fixed 30-minute slots (default 6:00 AM – 11:00 PM).
 - **Slot states** — Available, Booked (name + room), Your slot (with Cancel),
   Blocked/Maintenance (striped, with reason), Past.

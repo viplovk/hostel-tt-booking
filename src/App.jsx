@@ -22,6 +22,14 @@ const fmtTime = (t) => {
 };
 const slotDateTime = (date, slotTime) => new Date(`${date}T${slotTime}:00`);
 const normRoom = (r) => String(r || '').trim().toUpperCase();
+// Hostel rooms that exist: 101-132, 201-230, 301-330.
+const isValidRoom = (r) => {
+  const room = String(r || '').trim();
+  if (!/^\d+$/.test(room)) return false;
+  const n = Number(room);
+  return (n >= 101 && n <= 132) || (n >= 201 && n <= 230) || (n >= 301 && n <= 330);
+};
+const INVALID_ROOM_MSG = 'Write a valid room number of this hostel only (101–132, 201–230, 301–330).';
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
 function load(key, fallback) {
@@ -76,7 +84,10 @@ function seedBookings() {
 
 export default function App() {
   const [now, setNow] = useState(() => new Date());
-  const [profile, setProfile] = useState(() => load('tt-profile', null));
+  const [profile, setProfile] = useState(() => {
+    const saved = load('tt-profile', null);
+    return saved && isValidRoom(saved.room) ? saved : null;
+  });
   const [dateOffset, setDateOffset] = useState(0);
   const [filter, setFilter] = useState('all');
   const [bookings, setBookings] = useState(() =>
@@ -90,7 +101,10 @@ export default function App() {
   const [admin, setAdmin] = useState(false);
   const [toast, setToast] = useState(null);
 
-  const [showProfile, setShowProfile] = useState(() => !load('tt-profile', null));
+  const [showProfile, setShowProfile] = useState(() => {
+    const saved = load('tt-profile', null);
+    return !(saved && isValidRoom(saved.room));
+  });
   const [showRules, setShowRules] = useState(false);
   const [showPin, setShowPin] = useState(false);
   const [showAdmin, setShowAdmin] = useState(false);
@@ -441,6 +455,46 @@ export default function App() {
     setToast(banned ? `Room ${r} unblocked.` : `Room ${r} blocked from booking.`);
   }
 
+  async function authProfile(action, name, room, pin) {
+    // Returns an error message, or null on success (and logs the student in).
+    if (live) {
+      const { data, error } = await supabase.functions.invoke('profile-auth', {
+        body: { action, name, room, pin },
+      });
+      if (error || data?.error) {
+        let message = data?.error;
+        if (!message && error?.context) {
+          try { message = (await error.context.json())?.error; } catch { /* generic below */ }
+        }
+        return message || 'Login service unavailable. Try again in a bit.';
+      }
+      saveProfile({ name: data.name, room: data.room });
+      return null;
+    }
+    // Demo mode: accounts live in this browser only.
+    const accounts = load('tt-accounts', {});
+    const key = `${name.toLowerCase()}|${room}`;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${key}|${pin}`));
+    const hash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    if (action === 'register') {
+      if (accounts[key]) return 'This profile already exists. Login with your PIN instead.';
+      accounts[key] = hash;
+      save('tt-accounts', accounts);
+    } else {
+      if (!accounts[key]) return 'No profile found for this name + room. Create one first.';
+      if (accounts[key] !== hash) return 'Wrong PIN. Try again.';
+    }
+    saveProfile({ name, room });
+    return null;
+  }
+
+  function logoutProfile() {
+    setProfile(null);
+    try { localStorage.removeItem('tt-profile'); } catch { /* ignore */ }
+    setShowProfile(false);
+    setToast('Logged out. Login anytime with your name, room and PIN.');
+  }
+
   function saveProfile(next) {
     setProfile(next);
     save('tt-profile', next);
@@ -548,7 +602,7 @@ export default function App() {
         >
           <DoorOpen size={17} className="text-amber-400" />
           <span className="flex-1 text-sm">
-            Booking as <b>{profile.name}</b> · Room <b>{normRoom(profile.room)}</b>
+            Logged in as <b>{profile.name}</b> · Room <b>{normRoom(profile.room)}</b>
           </span>
           <ChevronRight size={16} className="text-zinc-500" />
         </button>
@@ -557,7 +611,7 @@ export default function App() {
           onClick={() => setShowProfile(true)}
           className="mt-3 w-full rounded-2xl bg-amber-500 px-4 py-3.5 text-sm font-bold text-black active:bg-amber-400"
         >
-          Add your name &amp; room to book
+          Login / create profile to book
         </button>
       )}
 
@@ -757,7 +811,8 @@ export default function App() {
         <ProfileSheet
           profile={profile}
           onClose={() => { setShowProfile(false); pendingSlot.current = null; }}
-          onSave={saveProfile}
+          onAuth={authProfile}
+          onLogout={logoutProfile}
         />
       )}
       {showRules && <RulesSheet settings={settings} onClose={() => setShowRules(false)} />}
@@ -920,25 +975,87 @@ function Sheet({ title, onClose, children }) {
 
 const inputCls = 'w-full rounded-2xl border border-line bg-black/40 px-4 py-3 text-[15px] outline-none placeholder:text-zinc-600 focus:border-amber-500/70';
 
-function ProfileSheet({ profile, onClose, onSave }) {
-  const [name, setName] = useState(profile?.name || '');
-  const [room, setRoom] = useState(profile?.room || '');
-  const valid = name.trim().length >= 2 && room.trim().length >= 1;
+function ProfileSheet({ profile, onClose, onAuth, onLogout }) {
+  const [name, setName] = useState('');
+  const [room, setRoom] = useState('');
+  const [pin, setPin] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(action) {
+    if (name.trim().length < 2) { setError('Enter your name.'); return; }
+    if (!isValidRoom(room)) { setError(INVALID_ROOM_MSG); return; }
+    if (!/^\d{4}$/.test(pin)) { setError('PIN must be exactly 4 digits.'); return; }
+    setError('');
+    setBusy(true);
+    const err = await onAuth(action, name.trim(), room.trim(), pin);
+    setBusy(false);
+    if (err) setError(err);
+  }
+
+  if (profile) {
+    return (
+      <Sheet title="Your profile" onClose={onClose}>
+        <div className="rounded-2xl border border-line bg-black/30 p-4 text-center">
+          <p className="text-lg font-bold">{profile.name}</p>
+          <p className="mt-0.5 text-sm text-zinc-400">Room {normRoom(profile.room)}</p>
+          <p className="mt-2 text-xs text-emerald-400">✓ Logged in — stays saved in this browser</p>
+        </div>
+        <p className="mt-3 text-xs leading-relaxed text-zinc-500">
+          Next time you open the site on this browser you will already be logged in.
+          On a new phone, login with the same name, room and your 4-digit PIN.
+        </p>
+        <button
+          onClick={onLogout}
+          className="mt-4 w-full rounded-2xl border border-red-500/40 py-3 font-bold text-red-300 active:bg-red-500/10"
+        >
+          Logout
+        </button>
+      </Sheet>
+    );
+  }
+
   return (
-    <Sheet title="Your profile" onClose={onClose}>
+    <Sheet title="Student login" onClose={onClose}>
       <p className="text-sm text-zinc-400">
-        Shown on your booked slots so others know who has the table. Saved on this device.
+        First time? Create your profile with a 4-digit PIN. After that, this browser
+        keeps you logged in — and the same PIN logs you in on any phone.
       </p>
       <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Name</label>
       <input className={`${inputCls} mt-1.5`} value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" />
       <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Hostel room number</label>
-      <input className={`${inputCls} mt-1.5`} value={room} onChange={(e) => setRoom(e.target.value)} autoComplete="off" />
+      <input
+        className={`${inputCls} mt-1.5`}
+        value={room}
+        onChange={(e) => setRoom(e.target.value.replace(/[^0-9]/g, '').slice(0, 3))}
+        autoComplete="off"
+        inputMode="numeric"
+      />
+      <p className="mt-1.5 text-xs text-zinc-500">Rooms 101–132 · 201–230 · 301–330</p>
+      <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">4-digit PIN</label>
+      <input
+        className={`${inputCls} mt-1.5 text-center font-mono text-xl tracking-[0.4em]`}
+        type="password"
+        inputMode="numeric"
+        autoComplete="off"
+        maxLength={4}
+        value={pin}
+        onChange={(e) => setPin(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))}
+      />
+      {error && <p className="mt-3 text-center text-sm font-medium text-red-300">{error}</p>}
       <button
-        disabled={!valid}
-        onClick={() => onSave({ name: name.trim(), room: normRoom(room) })}
+        disabled={busy}
+        onClick={() => submit('login')}
         className="mt-5 w-full rounded-2xl bg-amber-500 py-3.5 font-bold text-black disabled:opacity-40 active:bg-amber-400"
       >
-        Save profile
+        {busy ? 'Please wait…' : 'Login'}
+      </button>
+      <button
+        disabled={busy}
+        onClick={() => submit('register')}
+        className="mt-2 w-full rounded-2xl border border-amber-500/50 py-3.5 font-bold text-amber-300 disabled:opacity-40 active:bg-amber-500/10"
+      >
+        Create profile with this PIN
       </button>
     </Sheet>
   );

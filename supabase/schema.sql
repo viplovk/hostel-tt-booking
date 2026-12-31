@@ -11,6 +11,8 @@ create table if not exists public.users (
   auth_user_id uuid unique,
   name text not null check (char_length(trim(name)) >= 2),
   room_number text not null,
+  -- HMAC hash of the student's 4-digit PIN (set by profile-auth function)
+  pin_hash text,
   created_at timestamptz not null default now()
 );
 
@@ -43,6 +45,8 @@ create unique index if not exists bookings_one_per_slot
   on public.bookings (date, slot_time)
   where status in ('booked', 'blocked');
 
+create unique index if not exists users_name_room_unique
+  on public.users (lower(name), room_number);
 create index if not exists bookings_date_idx on public.bookings (date, slot_time);
 create index if not exists bookings_room_date_idx on public.bookings (room_number, date);
 
@@ -81,7 +85,6 @@ alter table public.blocked_rooms enable row level security;
 create policy "bookings are public" on public.bookings for select using (true);
 create policy "settings are public" on public.settings for select using (true);
 create policy "blocked rooms are public" on public.blocked_rooms for select using (true);
-create policy "users are public" on public.users for select using (true);
 
 -- Students can create a booking, but not for a blocked room, not in the past,
 -- and not beyond today/tomorrow. (Max-per-day and no-back-to-back are also
@@ -90,6 +93,8 @@ create policy "students can book" on public.bookings
   for insert
   with check (
     status = 'booked'
+    -- only real hostel rooms: 101-132, 201-230, 301-330
+    and room_number ~ '^(1(0[1-9]|[12][0-9]|3[0-2])|2(0[1-9]|[12][0-9]|30)|3(0[1-9]|[12][0-9]|30))$'
     and (
       (payment_status = 'free'
         and exists (select 1 from public.settings s where s.id = 1 and s.payments_enabled = false))
@@ -124,8 +129,8 @@ create policy "admin can insert settings" on public.settings
   for insert with check (true);
 create policy "admin manages blocked rooms" on public.blocked_rooms
   for all using (true) with check (true);
-create policy "students can save profile" on public.users
-  for insert with check (true);
+-- public.users has NO anon policies: profiles are managed only by the
+-- profile-auth Edge Function (service role), so PIN hashes never leak.
 
 -- Real-time: stream grid changes to every open phone.
 alter publication supabase_realtime add table public.bookings;
