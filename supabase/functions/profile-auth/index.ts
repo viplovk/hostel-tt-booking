@@ -58,6 +58,34 @@ Deno.serve(async (req) => {
     const pin = String(body.pin || '');
     const phone = String(body.phone || '').replace(/[^0-9]/g, '').replace(/^91(?=\d{10}$)/, '');
 
+    // Admin actions (Registered students list + reset PIN). The admin PIN is
+    // checked against the ADMIN_PIN secret; student PINs are never returned.
+    if (action === 'admin_list' || action === 'admin_reset_pin') {
+      const adminPin = Deno.env.get('ADMIN_PIN');
+      if (!adminPin) return json({ error: 'ADMIN_PIN secret is not set in Supabase.' }, 500);
+      if (String(body.admin_pin || '') !== adminPin) return json({ error: 'Wrong admin PIN.' }, 401);
+      if (action === 'admin_list') {
+        const { data, error } = await supabase
+          .from('users')
+          .select('id, name, room_number, phone, created_at')
+          .order('created_at', { ascending: true });
+        if (error) return json({ error: 'Could not load students.' }, 500);
+        return json({ ok: true, students: data });
+      }
+      const newPin = String(body.new_pin || '');
+      if (!/^\d{4}$/.test(newPin)) return json({ error: 'New PIN must be exactly 4 digits.' }, 400);
+      const { data: user } = await supabase
+        .from('users')
+        .select('id, name, room_number')
+        .eq('id', String(body.user_id || ''))
+        .maybeSingle();
+      if (!user) return json({ error: 'Student not found.' }, 404);
+      const hash = await pinHash(user.name, user.room_number, newPin);
+      const { error } = await supabase.from('users').update({ pin_hash: hash }).eq('id', user.id);
+      if (error) return json({ error: 'Could not reset PIN.' }, 500);
+      return json({ ok: true, name: user.name, room: user.room_number });
+    }
+
     if (!/^\d{4}$/.test(pin)) return json({ error: 'PIN must be exactly 4 digits.' }, 400);
 
     if (action === 'register') {

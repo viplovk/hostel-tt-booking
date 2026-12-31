@@ -1271,6 +1271,66 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
   const [banRoom, setBanRoom] = useState('');
   const [busy, setBusy] = useState(false);
   const [settingsError, setSettingsError] = useState('');
+  const [students, setStudents] = useState(null);
+  const [studentsError, setStudentsError] = useState('');
+  const [resetFor, setResetFor] = useState(null);
+  const [newPin, setNewPin] = useState('');
+  const [resetMsg, setResetMsg] = useState('');
+
+  useEffect(() => {
+    (async () => {
+      if (!isSupabaseConfigured) {
+        const accounts = load('tt-accounts', {});
+        setStudents(Object.values(accounts).map((a) => ({
+          id: `${a.name}|${a.room}`, name: a.name, room_number: a.room, phone: a.phone,
+        })));
+        return;
+      }
+      const { data, error } = await supabase.functions.invoke('profile-auth', {
+        body: { action: 'admin_list', admin_pin: ADMIN_PIN },
+      });
+      if (error || data?.error) {
+        let message = data?.error;
+        if (!message && error?.context) {
+          try { message = (await error.context.json())?.error; } catch { /* generic */ }
+        }
+        setStudentsError(message || 'Could not load registered students.');
+        return;
+      }
+      setStudents(data.students || []);
+    })();
+  }, []);
+
+  async function resetStudentPin(student) {
+    if (!/^\d{4}$/.test(newPin)) { setResetMsg('New PIN must be exactly 4 digits.'); return; }
+    if (!isSupabaseConfigured) {
+      const accounts = load('tt-accounts', {});
+      const key = `${student.name.toLowerCase()}|${student.room_number}`;
+      if (accounts[key]) {
+        const digest = await crypto.subtle.digest('SHA-256',
+          new TextEncoder().encode(`${key}|${newPin}`));
+        accounts[key].hash = [...new Uint8Array(digest)]
+          .map((b) => b.toString(16).padStart(2, '0')).join('');
+        save('tt-accounts', accounts);
+      }
+      setResetMsg(`PIN reset for ${student.name}. Tell them the new PIN.`);
+      setResetFor(null); setNewPin('');
+      return;
+    }
+    const { data, error } = await supabase.functions.invoke('profile-auth', {
+      body: { action: 'admin_reset_pin', admin_pin: ADMIN_PIN, user_id: student.id, new_pin: newPin },
+    });
+    if (error || data?.error) {
+      let message = data?.error;
+      if (!message && error?.context) {
+        try { message = (await error.context.json())?.error; } catch { /* generic */ }
+      }
+      setResetMsg(message || 'Could not reset PIN.');
+      return;
+    }
+    setResetMsg(`PIN reset for ${student.name}. Tell them the new PIN.`);
+    setResetFor(null); setNewPin('');
+  }
 
   const todayBooked = bookings.filter((b) => b.date === todayKey && b.status === 'booked').length;
   const tomorrowBooked = bookings.filter((b) => b.date !== todayKey && b.status === 'booked').length;
@@ -1307,6 +1367,59 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
           {pendingPayments.map((b) => `${b.student_name} · Room ${b.room_number} · ${fmtTime(b.slot_time)}`).join(', ')}
         </p>
       )}
+
+      <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">
+        Registered students{students ? ` (${students.length})` : ''}
+      </h3>
+      {studentsError && <p className="mt-2 text-sm text-red-300">{studentsError}</p>}
+      {!students && !studentsError && <p className="mt-2 text-sm text-zinc-500">Loading…</p>}
+      {students && students.length === 0 && (
+        <p className="mt-2 text-sm text-zinc-500">No students registered yet.</p>
+      )}
+      {students && students.length > 0 && (
+        <ul className="mt-3 space-y-2">
+          {students.map((st) => (
+            <li key={st.id} className="rounded-2xl border border-line bg-black/30 p-3.5 text-sm">
+              <div className="flex items-center justify-between gap-2">
+                <b>{st.name} · Room {st.room_number}</b>
+                <button
+                  onClick={() => { setResetFor(resetFor === st.id ? null : st.id); setNewPin(''); setResetMsg(''); }}
+                  className="shrink-0 rounded-lg border border-amber-500/50 px-2.5 py-1 text-xs font-bold text-amber-300 active:bg-amber-500/10"
+                >
+                  Reset PIN
+                </button>
+              </div>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                {st.phone || 'no phone'}
+                {st.created_at ? ` · joined ${new Date(st.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}` : ''}
+              </p>
+              {resetFor === st.id && (
+                <div className="mt-2.5 flex gap-2">
+                  <input
+                    className="w-28 rounded-xl border border-line bg-black/40 px-3 py-2 text-center font-mono tracking-[0.3em] outline-none focus:border-amber-500/70"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={newPin}
+                    onChange={(e) => setNewPin(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))}
+                  />
+                  <button
+                    onClick={() => resetStudentPin(st)}
+                    className="flex-1 rounded-xl bg-amber-500 py-2 text-sm font-bold text-black active:bg-amber-400"
+                  >
+                    Set new PIN
+                  </button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {resetMsg && <p className="mt-2 text-sm text-emerald-300">{resetMsg}</p>}
+      <p className="mt-2 text-xs text-zinc-500">
+        Student PINs are stored scrambled and can never be viewed — reset is the way
+        to help someone who forgot theirs.
+      </p>
 
       {claimedPayments.length > 0 && (
         <>
