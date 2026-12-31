@@ -1050,7 +1050,8 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
   const tomorrowBooked = bookings.filter((b) => b.date !== todayKey && b.status === 'booked').length;
   const blockedCount = bookings.filter((b) => b.status === 'blocked').length;
   const collectedToday = bookings
-    .filter((b) => b.date === todayKey && b.payment_status === 'paid')
+    .filter((b) => b.payment_status === 'paid' && b.paid_at &&
+      dateKey(new Date(b.paid_at)) === todayKey)
     .reduce((sum, b) => sum + (b.amount_paise || 0), 0);
   const pendingPayments = bookings.filter((b) => b.payment_status === 'pending');
   const claimedPayments = bookings
