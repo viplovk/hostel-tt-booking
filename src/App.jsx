@@ -469,13 +469,14 @@ export default function App() {
       <main className="mt-3 grid grid-cols-2 gap-2.5">
         {visibleSlots.map((slotTime) => {
           const entry = bySlot.get(slotTime);
-          const past = slotDateTime(selectedDate, slotTime) <= now;
+          const started = slotDateTime(selectedDate, slotTime) <= now;
+          const ended = slotDateTime(selectedDate, slotTime).getTime() + 30 * 60000 <= now.getTime();
           const mine = isMine(entry);
           const isCurrent = dateOffset === 0 && slotTime === currentSlot;
           return (
             <div
               key={slotTime}
-              role={!entry && !past ? 'button' : undefined}
+              role={!entry && !started ? 'button' : undefined}
               onClick={() => tapSlot(slotTime)}
               className={[
                 'min-h-[104px] rounded-2xl border p-3 text-left transition',
@@ -485,7 +486,7 @@ export default function App() {
                     ? 'slot-blocked border-line bg-panel'
                     : entry
                       ? 'border-line bg-panel'
-                      : past
+                      : ended
                         ? 'border-line/60 bg-panel/50 opacity-45'
                         : 'cursor-pointer border-line bg-panel active:border-amber-500/60 active:bg-zinc-900',
                 isCurrent ? 'ring-1 ring-amber-400/70' : '',
@@ -530,8 +531,12 @@ export default function App() {
                       <AdminMiniButton danger onClick={() => cancelBooking(entry, { force: true })}>Force-clear</AdminMiniButton>
                     )}
                   </>
-                ) : past ? (
+                ) : ended ? (
                   <p className="flex items-center gap-1.5 text-zinc-500"><Clock size={14} /> Past</p>
+                ) : isCurrent ? (
+                  <p className="flex items-center gap-1.5 font-medium text-emerald-400">
+                    <span className="pulse-dot h-2 w-2 rounded-full bg-emerald-400" /> Free now
+                  </p>
                 ) : (
                   <p className="flex items-center gap-1.5 font-medium text-emerald-400">
                     <span className="h-2 w-2 rounded-full bg-emerald-400" /> Available
