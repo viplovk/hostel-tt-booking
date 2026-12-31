@@ -119,7 +119,10 @@ async function handleCreateOrder(body: Record<string, string>) {
     const today = dateKey(now);
     const tomorrow = dateKey(new Date(now.getTime() + 86400000));
     if (date !== today && date !== tomorrow) return json({ error: 'Only today and tomorrow can be booked.' }, 400);
-    if (date === today && toMinutes(slotTime) <= now.getHours() * 60 + now.getMinutes()) {
+    const overnight = toMinutes(settings.close_time.slice(0, 5)) <= toMinutes(settings.open_time.slice(0, 5));
+    const afterMidnightSlot = overnight && toMinutes(slotTime) < toMinutes(settings.open_time.slice(0, 5));
+    if (date === today && !afterMidnightSlot &&
+        toMinutes(slotTime) <= now.getHours() * 60 + now.getMinutes()) {
       return json({ error: 'That slot has already started.' }, 400);
     }
 
@@ -139,7 +142,9 @@ async function handleCreateOrder(body: Record<string, string>) {
     if (active.length >= (settings.max_slots_per_day ?? 1)) {
       return json({ error: 'Daily slot limit reached. Cancel your other slot first.' }, 409);
     }
-    if (active.some((b) => Math.abs(toMinutes(b.slot_time.slice(0, 5)) - toMinutes(slotTime)) === 30)) {
+    const normMins = (t: string) =>
+      overnight && toMinutes(t) < toMinutes(settings.open_time.slice(0, 5)) ? toMinutes(t) + 1440 : toMinutes(t);
+    if (active.some((b) => Math.abs(normMins(b.slot_time.slice(0, 5)) - normMins(slotTime)) === 30)) {
       return json({ error: 'No back-to-back slots — leave at least one slot gap.' }, 409);
     }
 

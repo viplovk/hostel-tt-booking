@@ -209,11 +209,20 @@ export default function App() {
   const selectedDate = dateKey(addDays(now, dateOffset));
   const todayKey = dateKey(now);
 
+  // Overnight hours supported: close <= open means "next morning"
+  // (e.g. open 06:00, close 03:00 -> slots 06:00 ... 23:30, 00:00 ... 02:30).
+  const overnight = toMinutes(settings.close_time) <= toMinutes(settings.open_time);
+  const slotDT = (date, slotTime) => {
+    const d = slotDateTime(date, slotTime);
+    if (overnight && toMinutes(slotTime) < toMinutes(settings.open_time)) d.setDate(d.getDate() + 1);
+    return d;
+  };
   const slots = useMemo(() => {
     const list = [];
-    for (let m = toMinutes(settings.open_time); m + 30 <= toMinutes(settings.close_time); m += 30) {
-      list.push(toTime(m));
-    }
+    const start = toMinutes(settings.open_time);
+    let end = toMinutes(settings.close_time);
+    if (end <= start) end += 1440;
+    for (let m = start; m + 30 <= end; m += 30) list.push(toTime(m % 1440));
     return list;
   }, [settings.open_time, settings.close_time]);
 
@@ -230,23 +239,29 @@ export default function App() {
   );
 
   const myBookings = visibleBookings
-    .filter((b) => isMine(b) && slotDateTime(b.date, b.slot_time) > addDays(now, -1))
-    .sort((a, b) => `${a.date}${a.slot_time}`.localeCompare(`${b.date}${b.slot_time}`));
+    .filter((b) => isMine(b) && slotDT(b.date, b.slot_time) > addDays(now, -1))
+    .sort((a, b) => slotDT(a.date, a.slot_time) - slotDT(b.date, b.slot_time));
 
   const nowMins = now.getHours() * 60 + now.getMinutes();
-  const currentSlot = slots.find((s) => toMinutes(s) <= nowMins && nowMins < toMinutes(s) + 30);
+  const sessionDate = overnight && nowMins < toMinutes(settings.open_time)
+    ? dateKey(addDays(now, -1))
+    : todayKey;
+  const currentSlot = slots.find((s) => {
+    const start = slotDT(sessionDate, s).getTime();
+    return start <= now.getTime() && now.getTime() < start + 30 * 60000;
+  });
   const currentEntry = currentSlot
-    ? visibleBookings.find((b) => b.date === todayKey && b.slot_time === currentSlot)
+    ? visibleBookings.find((b) => b.date === sessionDate && b.slot_time === currentSlot)
     : null;
   const nextBooking = visibleBookings
-    .filter((b) => b.date === todayKey && b.status === 'booked' && toMinutes(b.slot_time) > nowMins)
-    .sort((a, b) => a.slot_time.localeCompare(b.slot_time))[0];
+    .filter((b) => b.status === 'booked' && slotDT(b.date, b.slot_time) > now)
+    .sort((a, b) => slotDT(a.date, a.slot_time) - slotDT(b.date, b.slot_time))[0];
   const countdown = currentSlot
-    ? Math.max(0, Math.floor((slotDateTime(todayKey, currentSlot).getTime() + 30 * 60000 - now.getTime()) / 1000))
+    ? Math.max(0, Math.floor((slotDT(sessionDate, currentSlot).getTime() + 30 * 60000 - now.getTime()) / 1000))
     : 0;
   const countdownLabel = `${pad(Math.floor(countdown / 60))}:${pad(countdown % 60)}`;
 
-  const freeCount = slots.filter((s) => !bySlot.has(s) && slotDateTime(selectedDate, s) > now).length;
+  const freeCount = slots.filter((s) => !bySlot.has(s) && slotDT(selectedDate, s) > now).length;
   const bookedCount = [...bySlot.values()].filter((b) => b.status === 'booked').length;
 
   /* ------------------------------- actions -------------------------------- */
@@ -255,13 +270,14 @@ export default function App() {
     if (blockedRooms.map(normRoom).includes(normRoom(profile.room))) {
       return `Room ${normRoom(profile.room)} is blocked by admin. Talk to the admin to get unblocked.`;
     }
-    if (slotDateTime(selectedDate, slotTime) <= now) return 'That slot has already started.';
+    if (slotDT(selectedDate, slotTime) <= now) return 'That slot has already started.';
     if (bySlot.has(slotTime)) return 'That slot was just taken.';
     const mineThatDay = visibleBookings.filter((b) => b.date === selectedDate && isMine(b));
     if (mineThatDay.length >= settings.max_slots_per_day) {
       return `Max ${settings.max_slots_per_day} slot${settings.max_slots_per_day > 1 ? 's' : ''} per student per day. Cancel your other slot first.`;
     }
-    if (mineThatDay.some((b) => Math.abs(toMinutes(b.slot_time) - toMinutes(slotTime)) === 30)) {
+    const slotIndex = slots.indexOf(slotTime);
+    if (mineThatDay.some((b) => Math.abs(slots.indexOf(b.slot_time) - slotIndex) === 1)) {
       return 'No back-to-back slots — leave at least one slot gap.';
     }
     return null;
@@ -269,7 +285,7 @@ export default function App() {
 
   function tapSlot(slotTime) {
     const entry = bySlot.get(slotTime);
-    if (entry || slotDateTime(selectedDate, slotTime) <= now) return;
+    if (entry || slotDT(selectedDate, slotTime) <= now) return;
     if (!profile) {
       pendingSlot.current = slotTime;
       setShowProfile(true);
@@ -377,7 +393,7 @@ export default function App() {
   }
 
   async function cancelBooking(entry, { force = false } = {}) {
-    const minsToStart = (slotDateTime(entry.date, entry.slot_time) - now) / 60000;
+    const minsToStart = (slotDT(entry.date, entry.slot_time) - now) / 60000;
     if (!force && minsToStart < 15) {
       setToast('Too late to cancel — cancellations close 15 minutes before the slot.');
       return;
@@ -389,7 +405,14 @@ export default function App() {
   }
 
   async function blockRange({ date, from, to, label }) {
-    const targets = slots.filter((s) => toMinutes(s) >= toMinutes(from) && toMinutes(s) < toMinutes(to));
+    const norm = (t) => {
+      const m = toMinutes(t);
+      return overnight && m < toMinutes(settings.open_time) ? m + 1440 : m;
+    };
+    let fromM = norm(from);
+    let toM = norm(to);
+    if (toM <= fromM) toM += 1440;
+    const targets = slots.filter((s) => norm(s) >= fromM && norm(s) < toM);
     const taken = targets.filter((s) => visibleBookings.some((b) => b.date === date && b.slot_time === s));
     const free = targets.filter((s) => !taken.includes(s));
     for (const slot_time of free) {
@@ -443,7 +466,7 @@ export default function App() {
   /* --------------------------------- render -------------------------------- */
   const visibleSlots = slots.filter((s) => {
     const entry = bySlot.get(s);
-    if (filter === 'available') return !entry && slotDateTime(selectedDate, s) > now;
+    if (filter === 'available') return !entry && slotDT(selectedDate, s) > now;
     if (filter === 'mine') return isMine(entry);
     return true;
   });
@@ -508,7 +531,7 @@ export default function App() {
           <p className="mt-2 text-base font-semibold">
             Table closed now
             <span className="block text-sm font-normal text-zinc-400">
-              Open {fmtTime(settings.open_time)} – {fmtTime(settings.close_time)} · book ahead below.
+              Open {fmtTime(settings.open_time)} – {fmtTime(settings.close_time)}{overnight ? ' (next morning)' : ''} · book ahead below.
             </span>
           </p>
         )}
@@ -618,10 +641,10 @@ export default function App() {
       <main className="mt-3 grid grid-cols-2 gap-2.5">
         {visibleSlots.map((slotTime) => {
           const entry = bySlot.get(slotTime);
-          const started = slotDateTime(selectedDate, slotTime) <= now;
-          const ended = slotDateTime(selectedDate, slotTime).getTime() + 30 * 60000 <= now.getTime();
+          const started = slotDT(selectedDate, slotTime) <= now;
+          const ended = slotDT(selectedDate, slotTime).getTime() + 30 * 60000 <= now.getTime();
           const mine = isMine(entry);
-          const isCurrent = dateOffset === 0 && slotTime === currentSlot;
+          const isCurrent = selectedDate === sessionDate && slotTime === currentSlot;
           return (
             <div
               key={slotTime}
@@ -1045,6 +1068,7 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
   const [blockLabel, setBlockLabel] = useState('Maintenance');
   const [banRoom, setBanRoom] = useState('');
   const [busy, setBusy] = useState(false);
+  const [settingsError, setSettingsError] = useState('');
 
   const todayBooked = bookings.filter((b) => b.date === todayKey && b.status === 'booked').length;
   const tomorrowBooked = bookings.filter((b) => b.date !== todayKey && b.status === 'booked').length;
@@ -1056,7 +1080,7 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
   const pendingPayments = bookings.filter((b) => b.payment_status === 'pending');
   const claimedPayments = bookings
     .filter((b) => b.payment_status === 'claimed')
-    .sort((a, b) => `${a.date}${a.slot_time}`.localeCompare(`${b.date}${b.slot_time}`));
+    .sort((a, b) => slotDT(a.date, a.slot_time) - slotDT(b.date, b.slot_time));
 
   return (
     <Sheet title="Admin dashboard" onClose={onClose}>
@@ -1202,7 +1226,9 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
       </label>
       <button
         onClick={() => {
-          if (toMinutes(closeTime) <= toMinutes(openTime)) return;
+          if (!openTime || !closeTime) { setSettingsError('Set both open and close times.'); return; }
+          if (openTime === closeTime) { setSettingsError('Open and close times cannot be the same.'); return; }
+          setSettingsError('');
           onSaveSettings({
             max_slots_per_day: maxSlots, open_time: openTime, close_time: closeTime,
             price_paise: Math.max(0, Math.round((parseFloat(priceRupees) || 0) * 100)),
@@ -1216,6 +1242,12 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
       >
         Save settings
       </button>
+      {settingsError && <p className="mt-2 text-center text-sm text-red-300">{settingsError}</p>}
+      <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+        Overnight hours work: close earlier than open (e.g. 6:00 AM → 3:00 AM) means
+        the table stays open past midnight, and after-midnight slots appear at the end of
+        each day&apos;s grid.
+      </p>
 
       <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">
         Block slots · {dateOffset === 0 ? 'Today' : 'Tomorrow'} ({selectedDate})
@@ -1232,7 +1264,7 @@ function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, 
       </div>
       <input className={`${inputCls} mt-2`} value={blockLabel} onChange={(e) => setBlockLabel(e.target.value)} placeholder="Reason — Maintenance, Tournament…" />
       <button
-        disabled={busy || toMinutes(blockTo) <= toMinutes(blockFrom)}
+        disabled={busy || blockFrom === blockTo}
         onClick={async () => {
           setBusy(true);
           try { await onBlockRange({ date: selectedDate, from: blockFrom, to: blockTo, label: blockLabel.trim() }); }
