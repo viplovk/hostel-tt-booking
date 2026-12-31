@@ -455,11 +455,11 @@ export default function App() {
     setToast(banned ? `Room ${r} unblocked.` : `Room ${r} blocked from booking.`);
   }
 
-  async function authProfile(action, name, room, pin) {
+  async function authProfile(action, { name = '', room = '', phone = '', pin }) {
     // Returns an error message, or null on success (and logs the student in).
     if (live) {
       const { data, error } = await supabase.functions.invoke('profile-auth', {
-        body: { action, name, room, pin },
+        body: { action, name, room, phone, pin },
       });
       if (error || data?.error) {
         let message = data?.error;
@@ -468,23 +468,35 @@ export default function App() {
         }
         return message || 'Login service unavailable. Try again in a bit.';
       }
-      saveProfile({ name: data.name, room: data.room });
+      saveProfile({ name: data.name, room: data.room, phone: data.phone || phone });
       return null;
     }
     // Demo mode: accounts live in this browser only.
     const accounts = load('tt-accounts', {});
-    const key = `${name.toLowerCase()}|${room}`;
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${key}|${pin}`));
-    const hash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const hashOf = async (n, r) => {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${n.toLowerCase()}|${r}|${pin}`));
+      return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    };
     if (action === 'register') {
-      if (accounts[key]) return 'This profile already exists. Login with your PIN instead.';
-      accounts[key] = hash;
+      const key = `${name.toLowerCase()}|${room}`;
+      if (accounts[key] || Object.values(accounts).some((a) => a.phone === phone)) {
+        return 'This profile or phone number already exists. Login with your PIN instead.';
+      }
+      accounts[key] = { name, room, phone, hash: await hashOf(name, room) };
       save('tt-accounts', accounts);
-    } else {
-      if (!accounts[key]) return 'No profile found for this name + room. Create one first.';
-      if (accounts[key] !== hash) return 'Wrong PIN. Try again.';
+      saveProfile({ name, room, phone });
+      return null;
     }
-    saveProfile({ name, room });
+    const found = phone
+      ? Object.values(accounts).find((a) => a.phone === phone)
+      : accounts[`${name.toLowerCase()}|${room}`];
+    if (!found) {
+      return phone
+        ? 'No profile found for this phone number. Create one first.'
+        : 'No profile found for this name + room. Create one first.';
+    }
+    if (found.hash !== await hashOf(found.name, found.room)) return 'Wrong PIN. Try again.';
+    saveProfile({ name: found.name, room: found.room, phone: found.phone });
     return null;
   }
 
@@ -976,19 +988,37 @@ function Sheet({ title, onClose, children }) {
 const inputCls = 'w-full rounded-2xl border border-line bg-black/40 px-4 py-3 text-[15px] outline-none placeholder:text-zinc-600 focus:border-amber-500/70';
 
 function ProfileSheet({ profile, onClose, onAuth, onLogout }) {
+  const [mode, setMode] = useState('login'); // login | create
+  const [loginWith, setLoginWith] = useState('phone'); // phone | name
   const [name, setName] = useState('');
   const [room, setRoom] = useState('');
+  const [phone, setPhone] = useState('');
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  async function submit(action) {
-    if (name.trim().length < 2) { setError('Enter your name.'); return; }
-    if (!isValidRoom(room)) { setError(INVALID_ROOM_MSG); return; }
+  const cleanPhone = phone.replace(/[^0-9]/g, '').replace(/^91(?=\d{10}$)/, '');
+
+  async function submit() {
+    if (mode === 'create') {
+      if (name.trim().length < 2) { setError('Enter your name.'); return; }
+      if (!isValidRoom(room)) { setError(INVALID_ROOM_MSG); return; }
+      if (!/^[6-9]\d{9}$/.test(cleanPhone)) { setError('Enter a valid 10-digit phone number.'); return; }
+    } else if (loginWith === 'phone') {
+      if (!/^[6-9]\d{9}$/.test(cleanPhone)) { setError('Enter a valid 10-digit phone number.'); return; }
+    } else {
+      if (name.trim().length < 2) { setError('Enter your name.'); return; }
+      if (!isValidRoom(room)) { setError(INVALID_ROOM_MSG); return; }
+    }
     if (!/^\d{4}$/.test(pin)) { setError('PIN must be exactly 4 digits.'); return; }
     setError('');
     setBusy(true);
-    const err = await onAuth(action, name.trim(), room.trim(), pin);
+    const err = await onAuth(mode === 'create' ? 'register' : 'login', {
+      name: name.trim(),
+      room: room.trim(),
+      phone: mode === 'create' || loginWith === 'phone' ? cleanPhone : '',
+      pin,
+    });
     setBusy(false);
     if (err) setError(err);
   }
@@ -998,12 +1028,14 @@ function ProfileSheet({ profile, onClose, onAuth, onLogout }) {
       <Sheet title="Your profile" onClose={onClose}>
         <div className="rounded-2xl border border-line bg-black/30 p-4 text-center">
           <p className="text-lg font-bold">{profile.name}</p>
-          <p className="mt-0.5 text-sm text-zinc-400">Room {normRoom(profile.room)}</p>
+          <p className="mt-0.5 text-sm text-zinc-400">
+            Room {normRoom(profile.room)}{profile.phone ? ` · ${profile.phone}` : ''}
+          </p>
           <p className="mt-2 text-xs text-emerald-400">✓ Logged in — stays saved in this browser</p>
         </div>
         <p className="mt-3 text-xs leading-relaxed text-zinc-500">
           Next time you open the site on this browser you will already be logged in.
-          On a new phone, login with the same name, room and your 4-digit PIN.
+          On a new phone, fast-login with your phone number + 4-digit PIN.
         </p>
         <button
           onClick={onLogout}
@@ -1015,23 +1047,65 @@ function ProfileSheet({ profile, onClose, onAuth, onLogout }) {
     );
   }
 
+  const tabCls = (active) =>
+    `flex-1 rounded-xl py-2.5 text-sm font-bold ${active ? 'bg-amber-500 text-black' : 'text-zinc-400'}`;
+
   return (
     <Sheet title="Student login" onClose={onClose}>
-      <p className="text-sm text-zinc-400">
-        First time? Create your profile with a 4-digit PIN. After that, this browser
-        keeps you logged in — and the same PIN logs you in on any phone.
-      </p>
-      <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Name</label>
-      <input className={`${inputCls} mt-1.5`} value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" />
-      <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Hostel room number</label>
-      <input
-        className={`${inputCls} mt-1.5`}
-        value={room}
-        onChange={(e) => setRoom(e.target.value.replace(/[^0-9]/g, '').slice(0, 3))}
-        autoComplete="off"
-        inputMode="numeric"
-      />
-      <p className="mt-1.5 text-xs text-zinc-500">Rooms 101–132 · 201–230 · 301–330</p>
+      <div className="flex rounded-2xl border border-line bg-black/40 p-1">
+        <button className={tabCls(mode === 'login')} onClick={() => { setMode('login'); setError(''); }}>Login</button>
+        <button className={tabCls(mode === 'create')} onClick={() => { setMode('create'); setError(''); }}>Create profile</button>
+      </div>
+
+      {mode === 'login' && loginWith === 'phone' && (
+        <>
+          <p className="mt-3 text-sm text-zinc-400">Fast login — just your phone number and PIN.</p>
+          <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Phone number</label>
+          <input
+            className={`${inputCls} mt-1.5`}
+            value={phone}
+            onChange={(e) => setPhone(e.target.value.replace(/[^0-9]/g, '').slice(0, 10))}
+            autoComplete="tel"
+            inputMode="numeric"
+          />
+        </>
+      )}
+
+      {(mode === 'create' || (mode === 'login' && loginWith === 'name')) && (
+        <>
+          {mode === 'create' && (
+            <p className="mt-3 text-sm text-zinc-400">
+              One-time setup. After this, this browser keeps you logged in, and your
+              phone + PIN logs you in fast on any phone.
+            </p>
+          )}
+          <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Name</label>
+          <input className={`${inputCls} mt-1.5`} value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" />
+          <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Hostel room number</label>
+          <input
+            className={`${inputCls} mt-1.5`}
+            value={room}
+            onChange={(e) => setRoom(e.target.value.replace(/[^0-9]/g, '').slice(0, 3))}
+            autoComplete="off"
+            inputMode="numeric"
+          />
+          <p className="mt-1.5 text-xs text-zinc-500">Rooms 101–132 · 201–230 · 301–330</p>
+          {mode === 'create' && (
+            <>
+              <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Phone number</label>
+              <input
+                className={`${inputCls} mt-1.5`}
+                value={phone}
+                onChange={(e) => setPhone(e.target.value.replace(/[^0-9]/g, '').slice(0, 10))}
+                autoComplete="tel"
+                inputMode="numeric"
+              />
+              <p className="mt-1.5 text-xs text-zinc-500">For fast login next time. Never shown on slots.</p>
+            </>
+          )}
+        </>
+      )}
+
       <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">4-digit PIN</label>
       <input
         className={`${inputCls} mt-1.5 text-center font-mono text-xl tracking-[0.4em]`}
@@ -1045,18 +1119,19 @@ function ProfileSheet({ profile, onClose, onAuth, onLogout }) {
       {error && <p className="mt-3 text-center text-sm font-medium text-red-300">{error}</p>}
       <button
         disabled={busy}
-        onClick={() => submit('login')}
+        onClick={submit}
         className="mt-5 w-full rounded-2xl bg-amber-500 py-3.5 font-bold text-black disabled:opacity-40 active:bg-amber-400"
       >
-        {busy ? 'Please wait…' : 'Login'}
+        {busy ? 'Please wait…' : mode === 'create' ? 'Create profile & login' : 'Login'}
       </button>
-      <button
-        disabled={busy}
-        onClick={() => submit('register')}
-        className="mt-2 w-full rounded-2xl border border-amber-500/50 py-3.5 font-bold text-amber-300 disabled:opacity-40 active:bg-amber-500/10"
-      >
-        Create profile with this PIN
-      </button>
+      {mode === 'login' && (
+        <button
+          onClick={() => { setLoginWith(loginWith === 'phone' ? 'name' : 'phone'); setError(''); }}
+          className="mt-3 w-full text-center text-sm font-semibold text-amber-300"
+        >
+          {loginWith === 'phone' ? 'Login with name + room instead' : 'Fast login with phone number'}
+        </button>
+      )}
     </Sheet>
   );
 }

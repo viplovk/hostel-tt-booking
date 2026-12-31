@@ -1,6 +1,7 @@
 // Student profile login with a 4-digit PIN.
-//   POST { action: "register", name, room, pin } -> creates the profile
-//   POST { action: "login",    name, room, pin } -> checks the PIN
+//   POST { action: "register", name, room, phone, pin } -> creates the profile
+//   POST { action: "login",    phone, pin }             -> fast login
+//   POST { action: "login",    name, room, pin }        -> checks the PIN
 // PINs are stored only as an HMAC hash keyed with the service-role key
 // (server-only), and the users table is not readable via the anon key.
 // Deploy with "Verify JWT" OFF; this function validates everything itself.
@@ -55,40 +56,47 @@ Deno.serve(async (req) => {
     const name = String(body.name || '').trim();
     const room = String(body.room || '').trim();
     const pin = String(body.pin || '');
+    const phone = String(body.phone || '').replace(/[^0-9]/g, '').replace(/^91(?=\d{10}$)/, '');
 
-    if (name.length < 2) return json({ error: 'Enter your name.' }, 400);
-    if (!isValidRoom(room)) {
-      return json({ error: 'Write a valid room number of this hostel only (101–132, 201–230, 301–330).' }, 400);
-    }
     if (!/^\d{4}$/.test(pin)) return json({ error: 'PIN must be exactly 4 digits.' }, 400);
 
-    const hash = await pinHash(name, room, pin);
-
     if (action === 'register') {
+      if (name.length < 2) return json({ error: 'Enter your name.' }, 400);
+      if (!isValidRoom(room)) {
+        return json({ error: 'Write a valid room number of this hostel only (101–132, 201–230, 301–330).' }, 400);
+      }
+      if (!/^[6-9]\d{9}$/.test(phone)) {
+        return json({ error: 'Enter a valid 10-digit phone number.' }, 400);
+      }
+      const hash = await pinHash(name, room, pin);
       const { error } = await supabase
         .from('users')
-        .insert({ name, room_number: room, pin_hash: hash });
+        .insert({ name, room_number: room, phone, pin_hash: hash });
       if (error) {
         if (error.code === '23505') {
-          return json({ error: 'This profile already exists. Login with your PIN instead.' }, 409);
+          return json({ error: 'This profile or phone number already exists. Login with your PIN instead.' }, 409);
         }
         return json({ error: 'Could not create profile. Try again.' }, 500);
       }
-      return json({ ok: true, name, room });
+      return json({ ok: true, name, room, phone });
     }
 
     if (action === 'login') {
-      const { data } = await supabase
-        .from('users')
-        .select('name, room_number, pin_hash')
-        .eq('room_number', room)
-        .ilike('name', name)
-        .maybeSingle();
+      // Fast login: phone + PIN. Fallback: name + room + PIN.
+      const query = supabase.from('users').select('name, room_number, phone, pin_hash');
+      const { data } = phone
+        ? await query.eq('phone', phone).maybeSingle()
+        : await query.eq('room_number', room).ilike('name', name).maybeSingle();
       if (!data) {
-        return json({ error: 'No profile found for this name + room. Create one first.' }, 404);
+        return json({
+          error: phone
+            ? 'No profile found for this phone number. Create one first.'
+            : 'No profile found for this name + room. Create one first.',
+        }, 404);
       }
+      const hash = await pinHash(data.name, data.room_number, pin);
       if (data.pin_hash !== hash) return json({ error: 'Wrong PIN. Try again.' }, 401);
-      return json({ ok: true, name: data.name, room: data.room_number });
+      return json({ ok: true, name: data.name, room: data.room_number, phone: data.phone });
     }
 
     return json({ error: 'Unknown action.' }, 400);

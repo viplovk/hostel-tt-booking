@@ -13,6 +13,8 @@ create table if not exists public.users (
   room_number text not null,
   -- HMAC hash of the student's 4-digit PIN (set by profile-auth function)
   pin_hash text,
+  -- 10-digit phone for fast login (phone + PIN)
+  phone text,
   created_at timestamptz not null default now()
 );
 
@@ -45,6 +47,8 @@ create unique index if not exists bookings_one_per_slot
   on public.bookings (date, slot_time)
   where status in ('booked', 'blocked');
 
+create unique index if not exists users_phone_unique
+  on public.users (phone) where phone is not null;
 create unique index if not exists users_name_room_unique
   on public.users (lower(name), room_number);
 create index if not exists bookings_date_idx on public.bookings (date, slot_time);
