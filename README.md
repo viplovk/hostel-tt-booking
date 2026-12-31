@@ -3,7 +3,7 @@
 Mobile-first, minimalist booking for the hostel table tennis table. One table,
 30-minute slots, no WhatsApp-group chaos.
 
-**Live app:** deployed on Vercel (see the repo description / deployment link).
+**Live app:** https://hostel-tt-booking.vercel.app
 
 ## Features
 
