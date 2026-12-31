@@ -1,0 +1,10 @@
+node_modules
+dist
+.env
+.env.local
+.env.*.local
+# PNG icons are generated at build time by scripts/generate-icons.mjs
+public/icons/*.png
+.DS_Store
+*.log
+.vercel

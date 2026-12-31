@@ -1,0 +1,875 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Ban, CalendarDays, Check, ChevronRight, CircleHelp, Clock, Crown, DoorOpen,
+  Lock, Shield, ShieldOff, Timer, Trash2, User, Wifi, WifiOff, Wrench, X,
+} from 'lucide-react';
+import { ADMIN_PIN, isSupabaseConfigured, supabase } from './lib/supabase.js';
+
+/* ---------------------------------- helpers --------------------------------- */
+
+const pad = (n) => String(n).padStart(2, '0');
+const dateKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const addDays = (d, n) => { const c = new Date(d); c.setDate(c.getDate() + n); return c; };
+const toMinutes = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+const toTime = (mins) => `${pad(Math.floor(mins / 60))}:${pad(mins % 60)}`;
+const fmtTime = (t) => {
+  const mins = typeof t === 'string' ? toMinutes(t) : t;
+  const h24 = Math.floor(mins / 60);
+  const suffix = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${pad(mins % 60)} ${suffix}`;
+};
+const slotDateTime = (date, slotTime) => new Date(`${date}T${slotTime}:00`);
+const normRoom = (r) => String(r || '').trim().toUpperCase();
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+function load(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch { return fallback; }
+}
+function save(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode */ }
+}
+
+const DEFAULT_SETTINGS = { max_slots_per_day: 1, open_time: '06:00', close_time: '23:00' };
+
+function seedBookings() {
+  const today = dateKey(new Date());
+  const tomorrow = dateKey(addDays(new Date(), 1));
+  const nowMins = new Date().getHours() * 60 + new Date().getMinutes();
+  const mk = (date, slot_time, student_name, room_number, status = 'booked', label = null) =>
+    ({ id: uid(), date, slot_time, student_name, room_number, status, label });
+  const samples = [
+    mk(today, '10:00', 'Aarav', '214'),
+    mk(today, '17:30', 'Kabir', '108'),
+    mk(today, '18:30', 'Rohan', '312'),
+    mk(today, '19:30', 'Dev', '205'),
+    mk(tomorrow, '07:00', 'Arjun', '121'),
+    mk(tomorrow, '18:30', 'Nikhil', '330'),
+    mk(tomorrow, '16:00', null, null, 'blocked', 'Tournament'),
+    mk(tomorrow, '16:30', null, null, 'blocked', 'Tournament'),
+  ];
+  // Keep today's samples in the future so the demo always looks alive.
+  return samples.filter((b) => b.date !== today || toMinutes(b.slot_time) > nowMins);
+}
+
+/* ----------------------------------- app ------------------------------------ */
+
+export default function App() {
+  const [now, setNow] = useState(() => new Date());
+  const [profile, setProfile] = useState(() => load('tt-profile', null));
+  const [dateOffset, setDateOffset] = useState(0);
+  const [filter, setFilter] = useState('all');
+  const [bookings, setBookings] = useState(() => load('tt-bookings', null) ?? seedBookings());
+  const [settings, setSettings] = useState(() => ({ ...DEFAULT_SETTINGS, ...load('tt-settings', {}) }));
+  const [blockedRooms, setBlockedRooms] = useState(() => load('tt-blocked-rooms', []));
+  const [live, setLive] = useState(false);
+  const [admin, setAdmin] = useState(false);
+  const [toast, setToast] = useState(null);
+
+  const [showProfile, setShowProfile] = useState(() => !load('tt-profile', null));
+  const [showRules, setShowRules] = useState(false);
+  const [showPin, setShowPin] = useState(false);
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [confirmSlot, setConfirmSlot] = useState(null); // slot_time string
+  const pendingSlot = useRef(null);
+
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3400);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  /* ------------------------------ data layer ------------------------------ */
+  // Demo mode persists to localStorage. With Supabase env vars set, the same
+  // state is hydrated from Postgres and kept fresh over realtime.
+  useEffect(() => { if (!live) save('tt-bookings', bookings); }, [bookings, live]);
+  useEffect(() => { if (!live) save('tt-settings', settings); }, [settings, live]);
+  useEffect(() => { if (!live) save('tt-blocked-rooms', blockedRooms); }, [blockedRooms, live]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    let cancelled = false;
+
+    async function fetchAll() {
+      const from = dateKey(new Date());
+      const [b, s, r] = await Promise.all([
+        supabase.from('bookings').select('*').gte('date', from).order('date').order('slot_time'),
+        supabase.from('settings').select('*').eq('id', 1).maybeSingle(),
+        supabase.from('blocked_rooms').select('room_number'),
+      ]);
+      if (cancelled) return;
+      if (b.error) throw b.error;
+      setBookings((b.data || []).map((row) => ({ ...row, slot_time: row.slot_time.slice(0, 5) })));
+      if (s.data) {
+        setSettings({
+          max_slots_per_day: s.data.max_slots_per_day,
+          open_time: s.data.open_time.slice(0, 5),
+          close_time: s.data.close_time.slice(0, 5),
+        });
+      }
+      if (r.data) setBlockedRooms(r.data.map((x) => x.room_number));
+      setLive(true);
+    }
+
+    fetchAll().catch(() => {
+      if (!cancelled) setToast('Could not reach Supabase — running in demo mode on this device.');
+    });
+
+    const channel = supabase
+      .channel('tt-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, fetchAll)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, fetchAll)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'blocked_rooms' }, fetchAll)
+      .subscribe();
+
+    return () => { cancelled = true; supabase.removeChannel(channel); };
+  }, []);
+
+  async function insertBooking(entry) {
+    if (live) {
+      const { data, error } = await supabase.from('bookings').insert(entry).select().single();
+      if (error) throw error;
+      setBookings((prev) => [...prev.filter((b) => b.id !== data.id),
+        { ...data, slot_time: data.slot_time.slice(0, 5) }]);
+    } else {
+      setBookings((prev) => [...prev, { ...entry, id: uid() }]);
+    }
+  }
+
+  async function deleteBooking(id) {
+    if (live) {
+      const { error } = await supabase.from('bookings').delete().eq('id', id);
+      if (error) throw error;
+    }
+    setBookings((prev) => prev.filter((b) => b.id !== id));
+  }
+
+  /* ------------------------------- derived -------------------------------- */
+  const selectedDate = dateKey(addDays(now, dateOffset));
+  const todayKey = dateKey(now);
+
+  const slots = useMemo(() => {
+    const list = [];
+    for (let m = toMinutes(settings.open_time); m + 30 <= toMinutes(settings.close_time); m += 30) {
+      list.push(toTime(m));
+    }
+    return list;
+  }, [settings.open_time, settings.close_time]);
+
+  const bySlot = useMemo(() => {
+    const map = new Map();
+    bookings.filter((b) => b.date === selectedDate).forEach((b) => map.set(b.slot_time, b));
+    return map;
+  }, [bookings, selectedDate]);
+
+  const isMine = (b) => Boolean(
+    profile && b && b.status === 'booked' &&
+    normRoom(b.room_number) === normRoom(profile.room) &&
+    String(b.student_name || '').trim().toLowerCase() === profile.name.trim().toLowerCase()
+  );
+
+  const myBookings = bookings
+    .filter((b) => isMine(b) && slotDateTime(b.date, b.slot_time) > addDays(now, -1))
+    .sort((a, b) => `${a.date}${a.slot_time}`.localeCompare(`${b.date}${b.slot_time}`));
+
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const currentSlot = slots.find((s) => toMinutes(s) <= nowMins && nowMins < toMinutes(s) + 30);
+  const currentEntry = currentSlot
+    ? bookings.find((b) => b.date === todayKey && b.slot_time === currentSlot)
+    : null;
+  const nextBooking = bookings
+    .filter((b) => b.date === todayKey && b.status === 'booked' && toMinutes(b.slot_time) > nowMins)
+    .sort((a, b) => a.slot_time.localeCompare(b.slot_time))[0];
+  const countdown = currentSlot
+    ? Math.max(0, Math.floor((slotDateTime(todayKey, currentSlot).getTime() + 30 * 60000 - now.getTime()) / 1000))
+    : 0;
+  const countdownLabel = `${pad(Math.floor(countdown / 60))}:${pad(countdown % 60)}`;
+
+  const freeCount = slots.filter((s) => !bySlot.has(s) && slotDateTime(selectedDate, s) > now).length;
+  const bookedCount = [...bySlot.values()].filter((b) => b.status === 'booked').length;
+
+  /* ------------------------------- actions -------------------------------- */
+  function bookingError(slotTime) {
+    if (!profile) return 'Add your name and room number first.';
+    if (blockedRooms.map(normRoom).includes(normRoom(profile.room))) {
+      return `Room ${normRoom(profile.room)} is blocked by admin. Talk to the admin to get unblocked.`;
+    }
+    if (slotDateTime(selectedDate, slotTime) <= now) return 'That slot has already started.';
+    if (bySlot.has(slotTime)) return 'That slot was just taken.';
+    const mineThatDay = bookings.filter((b) => b.date === selectedDate && isMine(b));
+    if (mineThatDay.length >= settings.max_slots_per_day) {
+      return `Max ${settings.max_slots_per_day} slot${settings.max_slots_per_day > 1 ? 's' : ''} per student per day. Cancel your other slot first.`;
+    }
+    if (mineThatDay.some((b) => Math.abs(toMinutes(b.slot_time) - toMinutes(slotTime)) === 30)) {
+      return 'No back-to-back slots — leave at least one slot gap.';
+    }
+    return null;
+  }
+
+  function tapSlot(slotTime) {
+    const entry = bySlot.get(slotTime);
+    if (entry || slotDateTime(selectedDate, slotTime) <= now) return;
+    if (!profile) {
+      pendingSlot.current = slotTime;
+      setShowProfile(true);
+      return;
+    }
+    const err = bookingError(slotTime);
+    if (err) { setToast(err); return; }
+    setConfirmSlot(slotTime);
+  }
+
+  async function confirmBooking() {
+    const slotTime = confirmSlot;
+    const err = bookingError(slotTime);
+    if (err) { setToast(err); setConfirmSlot(null); return; }
+    try {
+      await insertBooking({
+        date: selectedDate, slot_time: slotTime,
+        student_name: profile.name.trim(), room_number: normRoom(profile.room),
+        status: 'booked', label: null,
+      });
+      setConfirmSlot(null);
+      setToast(`Booked ${fmtTime(slotTime)}–${fmtTime(toMinutes(slotTime) + 30)} ${dateOffset === 0 ? 'today' : 'tomorrow'}. Be there within 5 mins!`);
+    } catch (e) {
+      setConfirmSlot(null);
+      setToast(e?.code === '23505' ? 'That slot was just taken by someone else.' : 'Booking failed. Try again.');
+    }
+  }
+
+  async function cancelBooking(entry, { force = false } = {}) {
+    const minsToStart = (slotDateTime(entry.date, entry.slot_time) - now) / 60000;
+    if (!force && minsToStart < 15) {
+      setToast('Too late to cancel — cancellations close 15 minutes before the slot.');
+      return;
+    }
+    try {
+      await deleteBooking(entry.id);
+      setToast(force ? `Cleared ${entry.student_name || 'blocked slot'} (${fmtTime(entry.slot_time)}).` : 'Your slot is cancelled.');
+    } catch { setToast('Could not cancel. Try again.'); }
+  }
+
+  async function blockRange({ date, from, to, label }) {
+    const targets = slots.filter((s) => toMinutes(s) >= toMinutes(from) && toMinutes(s) < toMinutes(to));
+    const taken = targets.filter((s) => bookings.some((b) => b.date === date && b.slot_time === s));
+    const free = targets.filter((s) => !taken.includes(s));
+    for (const slot_time of free) {
+      // Sequential inserts keep the unique (date, slot_time) guard meaningful.
+      await insertBooking({ date, slot_time, student_name: null, room_number: null, status: 'blocked', label: label || 'Blocked' });
+    }
+    setToast(
+      `Blocked ${free.length} slot${free.length === 1 ? '' : 's'}${taken.length ? ` — skipped ${taken.length} already booked/blocked` : ''}.`
+    );
+  }
+
+  async function saveSettings(next) {
+    setSettings(next);
+    if (live) {
+      const { error } = await supabase.from('settings').upsert({ id: 1, ...next });
+      if (error) { setToast('Could not save settings to Supabase.'); return; }
+    }
+    setToast('Settings saved.');
+  }
+
+  async function toggleBan(room) {
+    const r = normRoom(room);
+    if (!r) return;
+    const banned = blockedRooms.map(normRoom).includes(r);
+    setBlockedRooms((prev) => banned ? prev.filter((x) => normRoom(x) !== r) : [...prev, r]);
+    if (live) {
+      if (banned) await supabase.from('blocked_rooms').delete().eq('room_number', r);
+      else await supabase.from('blocked_rooms').insert({ room_number: r });
+    }
+    setToast(banned ? `Room ${r} unblocked.` : `Room ${r} blocked from booking.`);
+  }
+
+  function saveProfile(next) {
+    setProfile(next);
+    save('tt-profile', next);
+    setShowProfile(false);
+    if (pendingSlot.current) {
+      const slot = pendingSlot.current;
+      pendingSlot.current = null;
+      // Re-check rules with the fresh profile before opening confirm.
+      setTimeout(() => {
+        if (blockedRooms.map(normRoom).includes(normRoom(next.room))) {
+          setToast(`Room ${normRoom(next.room)} is blocked by admin.`);
+        } else {
+          setConfirmSlot(slot);
+        }
+      }, 50);
+    }
+  }
+
+  /* --------------------------------- render -------------------------------- */
+  const visibleSlots = slots.filter((s) => {
+    const entry = bySlot.get(s);
+    if (filter === 'available') return !entry && slotDateTime(selectedDate, s) > now;
+    if (filter === 'mine') return isMine(entry);
+    return true;
+  });
+
+  return (
+    <div className="mx-auto min-h-dvh w-full max-w-md px-4 pb-28 pt-[max(1rem,env(safe-area-inset-top))]">
+      {/* Header */}
+      <header className="flex items-center gap-3">
+        <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-amber-500 text-black">
+          <PaddleIcon />
+        </div>
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate text-lg font-bold leading-tight">Hostel TT</h1>
+          <p className="text-xs text-zinc-400">Table booking · 30-min slots</p>
+        </div>
+        <IconButton label="Hostel rules" onClick={() => setShowRules(true)}><CircleHelp size={20} /></IconButton>
+        <IconButton label="Your profile" onClick={() => setShowProfile(true)}><User size={20} /></IconButton>
+        <IconButton
+          label={admin ? 'Admin panel' : 'Admin mode'}
+          active={admin}
+          onClick={() => (admin ? setShowAdmin(true) : setShowPin(true))}
+        >
+          <Shield size={20} />
+        </IconButton>
+      </header>
+
+      {/* Live banner */}
+      <section className="mt-4 rounded-3xl border border-amber-500/25 bg-gradient-to-br from-amber-500/15 via-panel to-panel p-4">
+        <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-amber-400">
+          <span className="pulse-dot h-2 w-2 rounded-full bg-amber-400" />
+          {currentSlot ? 'Currently playing' : 'Table status'}
+          <span className="ml-auto flex items-center gap-1 normal-case tracking-normal text-zinc-400">
+            {live ? <Wifi size={13} /> : <WifiOff size={13} />}
+            {live ? 'Live for everyone' : 'Demo mode'}
+          </span>
+        </div>
+        {currentSlot ? (
+          <div className="mt-2 flex items-end justify-between gap-3">
+            <div className="min-w-0">
+              <p className="truncate text-xl font-bold">
+                {currentEntry?.status === 'booked'
+                  ? `${currentEntry.student_name} · Room ${currentEntry.room_number}`
+                  : currentEntry?.status === 'blocked'
+                    ? currentEntry.label || 'Blocked'
+                    : 'Table is free'}
+              </p>
+              <p className="mt-0.5 text-sm text-zinc-400">
+                {fmtTime(currentSlot)} – {fmtTime(toMinutes(currentSlot) + 30)}
+                {!currentEntry && nextBooking
+                  ? ` · Next: ${nextBooking.student_name} at ${fmtTime(nextBooking.slot_time)}`
+                  : ''}
+              </p>
+            </div>
+            <div className="shrink-0 rounded-2xl border border-line bg-black/40 px-3 py-2 text-center">
+              <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                <Timer size={11} /> Left
+              </div>
+              <div className="font-mono text-lg font-bold tabular-nums text-amber-400">{countdownLabel}</div>
+            </div>
+          </div>
+        ) : (
+          <p className="mt-2 text-base font-semibold">
+            Table closed now
+            <span className="block text-sm font-normal text-zinc-400">
+              Open {fmtTime(settings.open_time)} – {fmtTime(settings.close_time)} · book ahead below.
+            </span>
+          </p>
+        )}
+        {!live && (
+          <p className="mt-3 text-[11px] leading-relaxed text-zinc-500">
+            Demo mode: bookings live on this device only, with sample slots. Add Supabase keys to make it shared &amp; real-time.
+          </p>
+        )}
+      </section>
+
+      {/* Profile strip */}
+      {profile ? (
+        <button
+          onClick={() => setShowProfile(true)}
+          className="mt-3 flex w-full items-center gap-2 rounded-2xl border border-line bg-panel px-4 py-3 text-left active:bg-zinc-900"
+        >
+          <DoorOpen size={17} className="text-amber-400" />
+          <span className="flex-1 text-sm">
+            Booking as <b>{profile.name}</b> · Room <b>{normRoom(profile.room)}</b>
+          </span>
+          <ChevronRight size={16} className="text-zinc-500" />
+        </button>
+      ) : (
+        <button
+          onClick={() => setShowProfile(true)}
+          className="mt-3 w-full rounded-2xl bg-amber-500 px-4 py-3.5 text-sm font-bold text-black active:bg-amber-400"
+        >
+          Add your name &amp; room to book
+        </button>
+      )}
+
+      {/* My bookings */}
+      {myBookings.length > 0 && (
+        <section className="mt-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3">
+          <p className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-amber-400">
+            <Crown size={13} /> Your slot{myBookings.length > 1 ? 's' : ''}
+          </p>
+          {myBookings.map((b) => (
+            <div key={b.id} className="mt-2 flex items-center gap-2 text-sm">
+              <span className="flex-1">
+                <b>{b.date === todayKey ? 'Today' : 'Tomorrow'} · {fmtTime(b.slot_time)}–{fmtTime(toMinutes(b.slot_time) + 30)}</b>
+              </span>
+              <button
+                onClick={() => cancelBooking(b)}
+                className="rounded-full border border-red-500/40 px-3 py-1.5 text-xs font-semibold text-red-300 active:bg-red-500/10"
+              >
+                Cancel
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* Date tabs */}
+      <div className="mt-5 grid grid-cols-2 gap-1 rounded-2xl border border-line bg-panel p-1">
+        {[0, 1].map((offset) => {
+          const d = addDays(now, offset);
+          const active = dateOffset === offset;
+          return (
+            <button
+              key={offset}
+              onClick={() => setDateOffset(offset)}
+              className={`rounded-xl px-3 py-2.5 text-sm font-semibold transition ${active ? 'bg-amber-500 text-black' : 'text-zinc-400 active:bg-zinc-900'}`}
+            >
+              {offset === 0 ? 'Today' : 'Tomorrow'}
+              <span className={`block text-[11px] font-medium ${active ? 'text-black/60' : 'text-zinc-500'}`}>
+                {d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Filters + summary */}
+      <div className="mt-4 flex items-center gap-2">
+        {[['all', 'All'], ['available', 'Available'], ['mine', 'Mine']].map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => setFilter(key)}
+            className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold ${filter === key ? 'border-amber-500 bg-amber-500/15 text-amber-300' : 'border-line text-zinc-400 active:bg-zinc-900'}`}
+          >
+            {label}
+          </button>
+        ))}
+        <span className="ml-auto text-xs text-zinc-500">{freeCount} free · {bookedCount} booked</span>
+      </div>
+
+      {/* Slot grid */}
+      <main className="mt-3 grid grid-cols-2 gap-2.5">
+        {visibleSlots.map((slotTime) => {
+          const entry = bySlot.get(slotTime);
+          const past = slotDateTime(selectedDate, slotTime) <= now;
+          const mine = isMine(entry);
+          const isCurrent = dateOffset === 0 && slotTime === currentSlot;
+          return (
+            <div
+              key={slotTime}
+              role={!entry && !past ? 'button' : undefined}
+              onClick={() => tapSlot(slotTime)}
+              className={[
+                'min-h-[104px] rounded-2xl border p-3 text-left transition',
+                mine
+                  ? 'border-amber-500/70 bg-amber-500/10'
+                  : entry?.status === 'blocked'
+                    ? 'slot-blocked border-line bg-panel'
+                    : entry
+                      ? 'border-line bg-panel'
+                      : past
+                        ? 'border-line/60 bg-panel/50 opacity-45'
+                        : 'cursor-pointer border-line bg-panel active:border-amber-500/60 active:bg-zinc-900',
+                isCurrent ? 'ring-1 ring-amber-400/70' : '',
+              ].join(' ')}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-[15px] font-bold leading-tight">{fmtTime(slotTime)}</p>
+                  <p className="text-[11px] text-zinc-500">to {fmtTime(toMinutes(slotTime) + 30)}</p>
+                </div>
+                {isCurrent && (
+                  <span className="rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-bold text-black">NOW</span>
+                )}
+              </div>
+
+              <div className="mt-2.5 text-[13px]">
+                {mine ? (
+                  <>
+                    <p className="flex items-center gap-1 font-semibold text-amber-300"><Check size={14} /> Your slot</p>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); cancelBooking(entry); }}
+                      className="mt-2 rounded-full border border-red-500/40 px-3 py-1 text-xs font-semibold text-red-300 active:bg-red-500/10"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : entry?.status === 'blocked' ? (
+                  <>
+                    <p className="flex items-center gap-1.5 font-medium text-zinc-300"><Wrench size={14} /> {entry.label || 'Blocked'}</p>
+                    {admin && (
+                      <AdminMiniButton onClick={() => cancelBooking(entry, { force: true })}>Unblock</AdminMiniButton>
+                    )}
+                  </>
+                ) : entry ? (
+                  <>
+                    <p className="flex items-center gap-1.5 truncate font-medium text-zinc-300">
+                      <Lock size={13} className="shrink-0 text-zinc-500" />
+                      <span className="truncate">{entry.student_name}</span>
+                    </p>
+                    <p className="mt-0.5 text-xs text-zinc-500">Room {entry.room_number}</p>
+                    {admin && (
+                      <AdminMiniButton danger onClick={() => cancelBooking(entry, { force: true })}>Force-clear</AdminMiniButton>
+                    )}
+                  </>
+                ) : past ? (
+                  <p className="flex items-center gap-1.5 text-zinc-500"><Clock size={14} /> Past</p>
+                ) : (
+                  <p className="flex items-center gap-1.5 font-medium text-emerald-400">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" /> Available
+                  </p>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {visibleSlots.length === 0 && (
+          <p className="col-span-2 rounded-2xl border border-line bg-panel p-6 text-center text-sm text-zinc-400">
+            {filter === 'mine' ? 'No slots booked by you on this day.' : 'No slots match this filter.'}
+          </p>
+        )}
+      </main>
+
+      <footer className="mt-6 flex items-start gap-2 text-xs leading-relaxed text-zinc-500">
+        <CalendarDays size={15} className="mt-0.5 shrink-0" />
+        <p>
+          Max {settings.max_slots_per_day} slot{settings.max_slots_per_day > 1 ? 's' : ''} per student per day, no back-to-back.
+          Cancel up to 15 mins before. 5-minute no-show = admin can clear your slot.
+          {' '}Tip: browser menu → <b className="text-zinc-300">Add to Home Screen</b> to install as an app.
+        </p>
+      </footer>
+
+      {/* ------------------------------- modals ------------------------------- */}
+      {showProfile && (
+        <ProfileSheet
+          profile={profile}
+          onClose={() => { setShowProfile(false); pendingSlot.current = null; }}
+          onSave={saveProfile}
+        />
+      )}
+      {showRules && <RulesSheet settings={settings} onClose={() => setShowRules(false)} />}
+      {showPin && (
+        <PinSheet
+          onClose={() => setShowPin(false)}
+          onUnlock={() => { setAdmin(true); setShowPin(false); setShowAdmin(true); setToast('Admin mode on.'); }}
+        />
+      )}
+      {showAdmin && admin && (
+        <AdminSheet
+          bookings={bookings}
+          settings={settings}
+          blockedRooms={blockedRooms}
+          todayKey={todayKey}
+          selectedDate={selectedDate}
+          dateOffset={dateOffset}
+          onClose={() => setShowAdmin(false)}
+          onSaveSettings={saveSettings}
+          onBlockRange={blockRange}
+          onToggleBan={toggleBan}
+          onExitAdmin={() => { setAdmin(false); setShowAdmin(false); setToast('Admin mode off.'); }}
+        />
+      )}
+      {confirmSlot && profile && (
+        <Sheet onClose={() => setConfirmSlot(null)} title="Confirm booking">
+          <div className="rounded-2xl border border-line bg-black/40 p-4 text-center">
+            <p className="text-sm text-zinc-400">{dateOffset === 0 ? 'Today' : 'Tomorrow'} · {selectedDate}</p>
+            <p className="mt-1 text-2xl font-bold">{fmtTime(confirmSlot)} – {fmtTime(toMinutes(confirmSlot) + 30)}</p>
+            <p className="mt-1 text-sm text-zinc-400">{profile.name} · Room {normRoom(profile.room)}</p>
+          </div>
+          <p className="mt-3 text-xs leading-relaxed text-zinc-500">
+            Be at the table within 5 minutes of the start or admin can clear the slot.
+            You can cancel up to 15 minutes before it starts.
+          </p>
+          <button
+            onClick={confirmBooking}
+            className="mt-4 w-full rounded-2xl bg-amber-500 py-3.5 font-bold text-black active:bg-amber-400"
+          >
+            Book this slot
+          </button>
+          <button onClick={() => setConfirmSlot(null)} className="mt-2 w-full py-2 text-sm font-medium text-zinc-400">
+            Not now
+          </button>
+        </Sheet>
+      )}
+
+      {toast && (
+        <div className="fade-in fixed inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-50 mx-auto max-w-md rounded-2xl border border-line bg-zinc-900 px-4 py-3 text-center text-sm font-medium shadow-2xl">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------- components -------------------------------- */
+
+function PaddleIcon() {
+  return (
+    <svg width="24" height="24" viewBox="0 0 100 100" aria-hidden="true">
+      <circle cx="42" cy="40" r="27" fill="currentColor" opacity="0.9" />
+      <rect x="55" y="56" width="11" height="32" rx="5.5" transform="rotate(-38 60 72)" fill="currentColor" />
+      <circle cx="76" cy="24" r="10" fill="#0a0a0b" />
+    </svg>
+  );
+}
+
+function IconButton({ label, onClick, active, children }) {
+  return (
+    <button
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      className={`grid h-10 w-10 shrink-0 place-items-center rounded-full border ${active ? 'border-amber-500 bg-amber-500/15 text-amber-300' : 'border-line bg-panel text-zinc-300 active:bg-zinc-900'}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function AdminMiniButton({ children, onClick, danger }) {
+  return (
+    <button
+      onClick={(e) => { e.stopPropagation(); onClick(); }}
+      className={`mt-2 rounded-full border px-3 py-1 text-xs font-semibold ${danger ? 'border-red-500/40 text-red-300 active:bg-red-500/10' : 'border-amber-500/40 text-amber-300 active:bg-amber-500/10'}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Sheet({ title, onClose, children }) {
+  return (
+    <div className="fade-in fixed inset-0 z-40 flex items-end justify-center bg-black/70 sm:items-center" onClick={onClose}>
+      <div
+        className="sheet-up max-h-[88dvh] w-full max-w-md overflow-y-auto rounded-t-3xl border border-line bg-panel p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:rounded-3xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-lg font-bold">{title}</h2>
+          <button aria-label="Close" onClick={onClose} className="grid h-9 w-9 place-items-center rounded-full border border-line text-zinc-300 active:bg-zinc-900">
+            <X size={18} />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+const inputCls = 'w-full rounded-2xl border border-line bg-black/40 px-4 py-3 text-[15px] outline-none placeholder:text-zinc-600 focus:border-amber-500/70';
+
+function ProfileSheet({ profile, onClose, onSave }) {
+  const [name, setName] = useState(profile?.name || '');
+  const [room, setRoom] = useState(profile?.room || '');
+  const valid = name.trim().length >= 2 && room.trim().length >= 1;
+  return (
+    <Sheet title="Your profile" onClose={onClose}>
+      <p className="text-sm text-zinc-400">
+        Shown on your booked slots so others know who has the table. Saved on this device.
+      </p>
+      <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Name</label>
+      <input className={`${inputCls} mt-1.5`} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Viplov" autoComplete="name" />
+      <label className="mt-4 block text-xs font-semibold uppercase tracking-wider text-zinc-500">Hostel room number</label>
+      <input className={`${inputCls} mt-1.5`} value={room} onChange={(e) => setRoom(e.target.value)} placeholder="e.g. 214" autoComplete="off" />
+      <button
+        disabled={!valid}
+        onClick={() => onSave({ name: name.trim(), room: normRoom(room) })}
+        className="mt-5 w-full rounded-2xl bg-amber-500 py-3.5 font-bold text-black disabled:opacity-40 active:bg-amber-400"
+      >
+        Save profile
+      </button>
+    </Sheet>
+  );
+}
+
+function RulesSheet({ settings, onClose }) {
+  const rules = [
+    ['One table, 30-minute slots', `Slots run ${fmtTime(settings.open_time)} – ${fmtTime(settings.close_time)}, today and tomorrow only.`],
+    [`Max ${settings.max_slots_per_day} slot${settings.max_slots_per_day > 1 ? 's' : ''} per day`, 'Per student, so everyone gets a turn.'],
+    ['No back-to-back slots', 'Leave at least one slot gap between your bookings.'],
+    ['5-minute no-show rule', "If you aren't at the table within 5 minutes of your slot starting, admin can clear it for someone else."],
+    ['Cancel in time', 'You can cancel up to 15 minutes before your slot. After that, show up or lose it.'],
+    ['Repeat no-shows', 'Admin can block a room number from booking.'],
+  ];
+  return (
+    <Sheet title="Hostel rules" onClose={onClose}>
+      <ul className="space-y-3">
+        {rules.map(([title, body]) => (
+          <li key={title} className="rounded-2xl border border-line bg-black/30 p-3.5">
+            <p className="text-sm font-bold">{title}</p>
+            <p className="mt-0.5 text-sm text-zinc-400">{body}</p>
+          </li>
+        ))}
+      </ul>
+    </Sheet>
+  );
+}
+
+function PinSheet({ onClose, onUnlock }) {
+  const [pin, setPin] = useState('');
+  const [error, setError] = useState('');
+  function submit() {
+    if (pin === ADMIN_PIN) onUnlock();
+    else { setError('Wrong PIN.'); setPin(''); }
+  }
+  return (
+    <Sheet title="Admin mode" onClose={onClose}>
+      <p className="text-sm text-zinc-400">Enter the admin PIN to clear no-shows, block slots and change settings.</p>
+      <input
+        className={`${inputCls} mt-4 text-center font-mono text-xl tracking-[0.4em]`}
+        type="password"
+        inputMode="numeric"
+        autoComplete="off"
+        placeholder="••••"
+        value={pin}
+        onChange={(e) => { setPin(e.target.value); setError(''); }}
+        onKeyDown={(e) => e.key === 'Enter' && submit()}
+      />
+      {error && <p className="mt-2 text-center text-sm text-red-300">{error}</p>}
+      <button onClick={submit} className="mt-4 w-full rounded-2xl bg-amber-500 py-3.5 font-bold text-black active:bg-amber-400">
+        Unlock admin
+      </button>
+    </Sheet>
+  );
+}
+
+function AdminSheet({ bookings, settings, blockedRooms, todayKey, selectedDate, dateOffset, onClose, onSaveSettings, onBlockRange, onToggleBan, onExitAdmin }) {
+  const [maxSlots, setMaxSlots] = useState(settings.max_slots_per_day);
+  const [openTime, setOpenTime] = useState(settings.open_time);
+  const [closeTime, setCloseTime] = useState(settings.close_time);
+  const [blockFrom, setBlockFrom] = useState('16:00');
+  const [blockTo, setBlockTo] = useState('17:00');
+  const [blockLabel, setBlockLabel] = useState('Maintenance');
+  const [banRoom, setBanRoom] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const todayBooked = bookings.filter((b) => b.date === todayKey && b.status === 'booked').length;
+  const tomorrowBooked = bookings.filter((b) => b.date !== todayKey && b.status === 'booked').length;
+  const blockedCount = bookings.filter((b) => b.status === 'blocked').length;
+
+  return (
+    <Sheet title="Admin dashboard" onClose={onClose}>
+      <div className="grid grid-cols-3 gap-2 text-center">
+        {[[todayBooked, 'Booked today'], [tomorrowBooked, 'Booked tomorrow'], [blockedCount, 'Blocked slots']].map(([n, label]) => (
+          <div key={label} className="rounded-2xl border border-line bg-black/30 p-3">
+            <p className="text-xl font-bold text-amber-400">{n}</p>
+            <p className="text-[11px] text-zinc-500">{label}</p>
+          </div>
+        ))}
+      </div>
+      <p className="mt-3 text-xs leading-relaxed text-zinc-500">
+        Force-clear a no-show or unblock a slot with the buttons on its card in the grid.
+      </p>
+
+      <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">Booking settings</h3>
+      <div className="mt-3 flex items-center justify-between rounded-2xl border border-line bg-black/30 p-3.5">
+        <span className="text-sm">Max slots per student per day</span>
+        <div className="flex gap-1">
+          {[1, 2].map((n) => (
+            <button
+              key={n}
+              onClick={() => setMaxSlots(n)}
+              className={`h-9 w-10 rounded-xl text-sm font-bold ${maxSlots === n ? 'bg-amber-500 text-black' : 'border border-line text-zinc-400'}`}
+            >
+              {n}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mt-2 grid grid-cols-2 gap-2">
+        <label className="rounded-2xl border border-line bg-black/30 p-3 text-xs text-zinc-500">
+          Opens
+          <input type="time" step="1800" value={openTime} onChange={(e) => setOpenTime(e.target.value)} className="mt-1 w-full bg-transparent text-base font-semibold text-white outline-none" />
+        </label>
+        <label className="rounded-2xl border border-line bg-black/30 p-3 text-xs text-zinc-500">
+          Closes
+          <input type="time" step="1800" value={closeTime} onChange={(e) => setCloseTime(e.target.value)} className="mt-1 w-full bg-transparent text-base font-semibold text-white outline-none" />
+        </label>
+      </div>
+      <button
+        onClick={() => {
+          if (toMinutes(closeTime) <= toMinutes(openTime)) return;
+          onSaveSettings({ max_slots_per_day: maxSlots, open_time: openTime, close_time: closeTime });
+        }}
+        className="mt-3 w-full rounded-2xl bg-amber-500 py-3 font-bold text-black active:bg-amber-400"
+      >
+        Save settings
+      </button>
+
+      <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">
+        Block slots · {dateOffset === 0 ? 'Today' : 'Tomorrow'} ({selectedDate})
+      </h3>
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        <label className="rounded-2xl border border-line bg-black/30 p-3 text-xs text-zinc-500">
+          From
+          <input type="time" step="1800" value={blockFrom} onChange={(e) => setBlockFrom(e.target.value)} className="mt-1 w-full bg-transparent text-base font-semibold text-white outline-none" />
+        </label>
+        <label className="rounded-2xl border border-line bg-black/30 p-3 text-xs text-zinc-500">
+          Until
+          <input type="time" step="1800" value={blockTo} onChange={(e) => setBlockTo(e.target.value)} className="mt-1 w-full bg-transparent text-base font-semibold text-white outline-none" />
+        </label>
+      </div>
+      <input className={`${inputCls} mt-2`} value={blockLabel} onChange={(e) => setBlockLabel(e.target.value)} placeholder="Reason — Maintenance, Tournament…" />
+      <button
+        disabled={busy || toMinutes(blockTo) <= toMinutes(blockFrom)}
+        onClick={async () => {
+          setBusy(true);
+          try { await onBlockRange({ date: selectedDate, from: blockFrom, to: blockTo, label: blockLabel.trim() }); }
+          finally { setBusy(false); }
+        }}
+        className="mt-3 flex w-full items-center justify-center gap-2 rounded-2xl border border-amber-500/50 py-3 font-bold text-amber-300 disabled:opacity-40 active:bg-amber-500/10"
+      >
+        <Ban size={17} /> Block this range
+      </button>
+
+      <h3 className="mt-6 text-sm font-bold uppercase tracking-wider text-zinc-400">Blocked rooms (repeat no-shows)</h3>
+      <div className="mt-3 flex gap-2">
+        <input className={inputCls} value={banRoom} onChange={(e) => setBanRoom(e.target.value)} placeholder="Room number" />
+        <button
+          onClick={() => { onToggleBan(banRoom); setBanRoom(''); }}
+          disabled={!banRoom.trim()}
+          className="shrink-0 rounded-2xl bg-red-500/15 px-4 font-bold text-red-300 disabled:opacity-40"
+        >
+          Block
+        </button>
+      </div>
+      {blockedRooms.length === 0 ? (
+        <p className="mt-2 text-sm text-zinc-500">No rooms blocked.</p>
+      ) : (
+        <ul className="mt-2 space-y-2">
+          {blockedRooms.map((room) => (
+            <li key={room} className="flex items-center gap-2 rounded-2xl border border-line bg-black/30 px-3.5 py-2.5 text-sm">
+              <ShieldOff size={15} className="text-red-300" />
+              <span className="flex-1">Room {normRoom(room)}</span>
+              <button onClick={() => onToggleBan(room)} className="flex items-center gap-1 text-xs font-semibold text-zinc-300">
+                <Trash2 size={14} /> Unblock
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <button onClick={onExitAdmin} className="mt-6 w-full py-2 text-sm font-semibold text-zinc-400">
+        Exit admin mode
+      </button>
+    </Sheet>
+  );
+}
