@@ -14,7 +14,7 @@ const addDays = (d, n) => { const c = new Date(d); c.setDate(c.getDate() + n); r
 const toMinutes = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
 const toTime = (mins) => `${pad(Math.floor(mins / 60))}:${pad(mins % 60)}`;
 const fmtTime = (t) => {
-  const mins = typeof t === 'string' ? toMinutes(t) : t;
+  const mins = (typeof t === 'string' ? toMinutes(t) : t) % 1440;
   const h24 = Math.floor(mins / 60);
   const suffix = h24 >= 12 ? 'PM' : 'AM';
   const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
